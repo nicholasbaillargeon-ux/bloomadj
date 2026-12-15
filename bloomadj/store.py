@@ -26,7 +26,13 @@ def db():
               CREATE TABLE IF NOT EXISTS positions(symbol TEXT PRIMARY KEY, qty REAL NOT NULL, cost REAL NOT NULL);
               CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
               CREATE TABLE IF NOT EXISTS trials(hash TEXT PRIMARY KEY, at REAL, strategy TEXT, config TEXT,
-                                                sharpe_daily REAL, runs INTEGER DEFAULT 1);""")
+                                                sharpe_daily REAL, runs INTEGER DEFAULT 1);
+              CREATE TABLE IF NOT EXISTS layouts(name TEXT PRIMARY KEY, body TEXT NOT NULL, at REAL);
+              CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, symbol TEXT, op TEXT, value REAL, rules TEXT,
+                                                state TEXT, created REAL, checked REAL, fired REAL, fires INTEGER DEFAULT 0);
+              CREATE TABLE IF NOT EXISTS alert_log(id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL, alert INTEGER, title TEXT, body TEXT, pushed INTEGER, note TEXT);
+              CREATE TABLE IF NOT EXISTS live(id INTEGER PRIMARY KEY AUTOINCREMENT, strategy TEXT NOT NULL, bar TEXT NOT NULL, at REAL NOT NULL,
+                                              on_time INTEGER NOT NULL, config TEXT NOT NULL, weights TEXT, code TEXT, prev TEXT, hash TEXT, UNIQUE(strategy, bar));""")
             with c:
                 yield c
         finally:
@@ -34,6 +40,9 @@ def db():
 
 
 def watchlist() -> list[str]:
+    if settings.demo:
+        from .demo import WATCH
+        return WATCH
     with db() as c:
         if not c.execute("SELECT 1 FROM kv WHERE k='watch_seeded'").fetchone():
             c.executemany("INSERT OR IGNORE INTO watch VALUES(?,?)", [(s, i) for i, s in enumerate(DEFAULT_WATCH)])
@@ -54,6 +63,8 @@ def watch_remove(sym: str) -> None:
 
 
 def positions() -> list[dict]:
+    if settings.demo:
+        return []
     with db() as c:
         return [dict(r) for r in c.execute("SELECT * FROM positions ORDER BY symbol")]
 
@@ -68,6 +79,8 @@ def position_set(sym: str, qty: float, cost: float) -> None:
 
 def record_trial(strategy: str, config: dict, sharpe_daily: float) -> None:
     """Re-running an identical configuration is not a new trial; changing any input is."""
+    if settings.demo:
+        return                  # strangers share the demo; one visitor's tries are not another's
     blob = json.dumps({"s": strategy, **config}, sort_keys=True, default=str)
     h = hashlib.sha1(blob.encode()).hexdigest()
     with db() as c:

@@ -1,0 +1,23 @@
+# Runs on GitHub as is. Gitea Actions reads the same file from the same path once a runner is registered.
+name: tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.13"
+      - run: uv sync --locked
+      - name: Look-ahead audit, every strategy
+        run: uv run pytest -q tests/test_engine.py -k lookahead
+      - name: Offline test suite
+        run: uv run pytest -q
+      - name: Front end parses
+        run: for f in bloomadj/static/*.js; do node --check --input-type=module < "$f"; done

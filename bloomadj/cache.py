@@ -47,7 +47,7 @@ def clean(x: Any) -> Any:
 
 RETRY_AFTER = 30      # after a failure, serve last-good this long before bothering the feed again
 MAX_KEYS = 600
-SHAPE = "2"           # bump when any feed function changes what it returns, or old files outlive the code
+SHAPE = "3"           # bump when any feed function changes what it returns, or old files outlive the code
 
 _entries: "OrderedDict[str, dict]" = OrderedDict()
 _locks: dict[str, threading.Lock] = {}
@@ -97,9 +97,13 @@ def cached(key: str, ttl: float, source: str, fn: Callable[[], Any], persist: bo
             raise FeedError(e["error"])
         t0 = time.time()
         try:
-            if settings.offline:
+            if settings.demo:
+                from . import demo
+                data, source, persist = clean(demo.answer(key)), "simulated data", False
+            elif settings.offline:
                 raise FeedError("offline mode")
-            data = clean(fn())
+            else:
+                data = clean(fn())
             _note(source, True, (time.time() - t0) * 1000)
             e = {"data": data, "at": time.time(), "source": source}
             if persist:
@@ -112,6 +116,11 @@ def cached(key: str, ttl: float, source: str, fn: Callable[[], Any], persist: bo
                     pass
         except BadInput:          # the request was wrong, not the feed
             raise
+        except FeedError:
+            if settings.demo:     # switched off on purpose: say that, not which feed
+                raise
+            e = {**(e or {"source": source}), "failed_at": time.time(), "error": "offline mode"}
+            _note(source, False, 0, "offline mode")
         except Exception as ex:
             msg = f"{source}: {type(ex).__name__}: {str(ex)[:160]}"
             _note(source, False, (time.time() - t0) * 1000, msg)

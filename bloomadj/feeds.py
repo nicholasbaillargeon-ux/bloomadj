@@ -5,9 +5,11 @@ import html
 import io
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from zoneinfo import ZoneInfo
 
 import httpx
 import numpy as np
@@ -16,12 +18,14 @@ from defusedxml import ElementTree
 
 from . import derivs
 from .cache import cached
-from .config import BadInput
+from .config import BadInput, settings
 from .lake import bar_time, load, source_of
 
 BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+NY = ZoneInfo("America/New_York")
 _yahoo = threading.BoundedSemaphore(4)     # Yahoo answers bursts with 429
 
+QUOTES = "simulated data" if settings.demo else "yahoo quotes"
 BOARDS = {
     "WEI": ("World equity indices", [
         ("Americas", [("^GSPC", "S&P 500"), ("^DJI", "Dow Jones"), ("^IXIC", "Nasdaq Comp"), ("^NDX", "Nasdaq 100"),
@@ -92,10 +96,25 @@ def _yahoo_quotes(symbols: list[str]) -> dict:
     return out
 
 
+LATEST: dict[str, tuple[float, dict]] = {}     # filled by the streaming loop, so panes need not ask Yahoo again
+
+
+def tick(symbols: list[str]) -> dict:
+    """One batched call for every symbol any open terminal is showing."""
+    syms = sorted(set(symbols))
+    r = cached("quotes:" + ",".join(syms), 4, QUOTES, lambda: _yahoo_quotes(syms), persist=False)
+    if not r["meta"]["stale"]:
+        LATEST.update({s: (r["meta"]["as_of"], q) for s, q in r["data"].items()})
+    return r
+
+
 def quotes(symbols: list[str]) -> dict:
     syms = sorted(set(symbols))
+    hit = [LATEST.get(s) for s in syms]
+    if all(hit) and time.time() - min(h[0] for h in hit) < 20:
+        return {"data": {s: h[1] for s, h in zip(syms, hit)}, "meta": {"source": QUOTES, "as_of": min(h[0] for h in hit), "stale": False, "error": None}}
     try:
-        return cached("quotes:" + ",".join(syms), 15, "yahoo quotes", lambda: _yahoo_quotes(syms), persist=len(syms) > 1)
+        return cached("quotes:" + ",".join(syms), 15, QUOTES, lambda: _yahoo_quotes(syms), persist=len(syms) > 1)
     except BadInput:
         raise
     except Exception as ex:
@@ -149,7 +168,7 @@ def intraday(sym: str, span: str) -> dict:
 # ---------------------------------------------------------------- company
 
 PROFILE = ["longName", "shortName", "sector", "industry", "country", "city", "state", "website", "fullTimeEmployees",
-           "longBusinessSummary", "quoteType", "currency", "exchange", "fundFamily", "category", "totalAssets", "marketCap",
+           "longBusinessSummary", "quoteType", "currency", "financialCurrency", "exchange", "fundFamily", "category", "totalAssets", "marketCap",
            "enterpriseValue", "trailingPE", "forwardPE", "pegRatio", "trailingPegRatio", "priceToBook",
            "priceToSalesTrailing12Months", "enterpriseToEbitda", "enterpriseToRevenue", "profitMargins", "operatingMargins",
            "grossMargins", "returnOnEquity", "returnOnAssets", "revenueGrowth", "earningsGrowth", "totalRevenue", "ebitda",
@@ -236,6 +255,11 @@ def holders(sym: str) -> dict:
     return cached(f"hds:{sym}", 24 * 3600, "yahoo fundamentals", go)
 
 
+def _accession(url) -> str | None:
+    m = re.search(r"\d{10}-\d{2}-\d{6}", url or "")
+    return m[0] if m else None
+
+
 def filings(sym: str) -> dict:
     def go():
         import yfinance as yf
@@ -243,7 +267,8 @@ def filings(sym: str) -> dict:
             f = yf.Ticker(sym).sec_filings
         if not f:
             raise BadInput(f"no SEC filings for {sym}")
-        return [{"date": x.get("date"), "type": x.get("type"), "title": x.get("title"), "url": x.get("edgarUrl")} for x in f[:60]]
+        return [{"date": x.get("date"), "type": x.get("type"), "title": x.get("title"), "url": x.get("edgarUrl"),
+                 "id": _accession(x.get("edgarUrl")), "doc": (x.get("exhibits") or {}).get(x.get("type"))} for x in f[:80]]
     return cached(f"cf:{sym}", 6 * 3600, "yahoo filings", go)
 
 
@@ -498,3 +523,128 @@ def movers(kind: str) -> dict:
                  "chg": x.get("regularMarketChange"), "volume": x.get("regularMarketVolume"), "adv": x.get("averageDailyVolume3Month"),
                  "mcap": x.get("marketCap")} for x in q]
     return cached(f"movers:{kind}", 60, "yahoo screener", go)
+
+
+# ---------------------------------------------------------------- chart events
+
+def events(sym: str) -> dict:
+    """Dividends, splits and earnings dates for the chart. Funds have no earnings; that is not an error."""
+    def go():
+        import yfinance as yf
+        t = yf.Ticker(sym)
+        with _yahoo:
+            a = t.history(period="max", interval="1d", auto_adjust=False, actions=True)
+            try:
+                e = t.earnings_dates
+            except Exception:
+                e = None
+        day = lambda ts: pd.Timestamp(ts).strftime("%Y-%m-%d")
+        col = lambda c: a[c][a[c] != 0] if c in a else pd.Series(dtype=float)
+        out = [{"date": day(d), "kind": "dividend", "value": float(v)} for d, v in col("Dividends").items()]
+        out += [{"date": day(d), "kind": "split", "value": float(v)} for d, v in col("Stock Splits").items()]
+        for d, r in (e.iterrows() if e is not None else ()):
+            out.append({"date": day(d), "kind": "earnings", "after_close": pd.Timestamp(d).hour >= 16, "estimate": r.get("EPS Estimate"),
+                        "value": r.get("Reported EPS"), "surprise": r.get("Surprise(%)")})
+        return sorted(out, key=lambda x: x["date"])
+    return cached(f"events:{sym}", 12 * 3600, "yahoo fundamentals", go)
+
+
+# ---------------------------------------------------------------- relative value
+
+def peers(sym: str, chosen: list[str]) -> dict:
+    """Same-industry companies by size, or whatever the caller names, with valuation and growth side by side."""
+    from . import screen
+    how = "chosen by you"
+    if not chosen:
+        t = screen.table()
+        if t is not None and sym in t.index and t.loc[sym, "industry"]:
+            d = t[(t["industry"] == t.loc[sym, "industry"]) & ~t["etf"] & ~t["debt"]].sort_values("mcap", ascending=False)
+            d = d[~d["name"].str.lower().str.split().str[0].duplicated() | (d.index == sym)]        # one share class each
+            # nearest in size, so a small company is not measured only against the giants
+            near = (np.log(d["mcap"].clip(lower=1)) - np.log(max(t.loc[sym, "mcap"], 1))).abs().sort_values()
+            chosen, how = [s for s in near.index if s != sym][:8], f"nearest in size in {t.loc[sym, 'industry']}, as Nasdaq files it"
+        if not chosen:
+            def go():
+                from yfinance.data import YfData
+                with _yahoo:
+                    j = YfData().get_raw_json(f"https://query1.finance.yahoo.com/v6/finance/recommendationsbysymbol/{sym}")
+                return [x["symbol"] for x in j["finance"]["result"][0]["recommendedSymbols"]]
+            chosen, how = cached(f"peers:{sym}", 7 * 86400, "yahoo search", go)["data"], "similar names by Yahoo"
+    syms = [sym] + [s for s in dict.fromkeys(chosen) if s != sym][:9]
+
+    def one(s):
+        try:
+            return profile(s)
+        except Exception:
+            return None
+    with ThreadPoolExecutor(4) as ex:
+        got = dict(zip(syms, ex.map(one, syms)))
+    if not got[sym]:
+        raise BadInput(f"no fundamentals for {sym}")
+    F = {"mcap": "marketCap", "pe": "trailingPE", "fpe": "forwardPE", "ev_ebitda": "enterpriseToEbitda", "ps": "priceToSalesTrailing12Months",
+         "pb": "priceToBook", "rev_g": "revenueGrowth", "eps_g": "earningsGrowth", "gm": "grossMargins", "om": "operatingMargins", "nm": "profitMargins", "roe": "returnOnEquity"}
+    rows = [{"symbol": s, "name": p["data"].get("longName") or s, **{k: p["data"].get(v) for k, v in F.items()}} for s, p in got.items() if p]
+    for r in rows:
+        x = got[r["symbol"]]["data"]
+        # An ADR is priced in dollars but reports in its own currency, and Yahoo divides one by the other
+        r["mixed"] = bool(x.get("financialCurrency") and x.get("currency") and x["financialCurrency"] != x["currency"])
+        if r["mixed"]:
+            r.update(ev_ebitda=None, ps=None, pb=None)
+    med = {}
+    for k in F:
+        v = [r[k] for r in rows if r["symbol"] != sym and isinstance(r[k], (int, float)) and (r[k] > 0 or k not in ("pe", "fpe", "ev_ebitda", "ps", "pb"))]
+        med[k] = float(np.median(v)) if v else None
+    return {"data": {"symbol": sym, "how": how, "rows": rows, "median": med, "missing": [s for s, p in got.items() if not p], "mixed": [r["symbol"] for r in rows if r["mixed"]]},
+            "meta": {**got[sym]["meta"], "as_of": min(p["meta"]["as_of"] for p in got.values() if p)}}
+
+
+# ---------------------------------------------------------------- Fed funds futures
+
+MONTHS = {m: i + 1 for i, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split())}
+
+
+def parse_fomc(text: str) -> list[date]:
+    """Scheduled decision days: the last day of each meeting on the Fed's calendar page."""
+    out = []
+    parts = re.split(r"(20\d\d) FOMC Meetings", text)
+    for year, body in zip(parts[1::2], parts[2::2]):
+        for m, d in re.findall(r'fomc-meeting__month[^>]*>(.*?)</div>.*?fomc-meeting__date[^>]*>(.*?)</div>', body, re.S):
+            m, d = _txt(m).lower(), _txt(d).lower()
+            if "notation" in d or "unscheduled" in d or "cancel" in d or not re.search(r"\d", d):
+                continue
+            mon = MONTHS.get(re.split(r"[/\s]+", m.strip())[-1][:3])
+            if mon:
+                out.append(date(int(year), mon, int(re.findall(r"\d+", d)[-1])))
+    return sorted(set(out))
+
+
+def fed_path() -> dict:
+    def go():
+        from yfinance.data import YfData
+        today = datetime.now(NY).date()
+        fomc = parse_fomc(_get("https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm").text)
+        ahead = [d for d in fomc if d > today or (d == today and datetime.now(NY).hour < 14)]
+        if not ahead:
+            raise RuntimeError("no future meetings on the Fed's calendar page")
+        e = _get("https://markets.newyorkfed.org/api/rates/unsecured/effr/last/1.json").json()["refRates"][0]
+        months = [((today.year * 12 + today.month - 1 + i) // 12, (today.month - 1 + i) % 12 + 1) for i in range(16)]
+        sym = {f"ZQ{'FGHJKMNQUVXZ'[m - 1]}{y % 100:02d}.CBT": (y, m) for y, m in months}
+        with _yahoo:
+            q = YfData().get_raw_json("https://query1.finance.yahoo.com/v7/finance/quote", params={"symbols": ",".join(sym), "formatted": "false"})["quoteResponse"]["result"]
+        avg = {sym[x["symbol"]]: 100 - x["regularMarketPrice"] for x in q if x.get("symbol") in sym and x.get("regularMarketPrice")}
+        if len(avg) < 3:
+            raise RuntimeError("fed funds futures are not quoted")
+        return derivs.fed_path(avg, ahead, e["percentRate"], e["targetRateFrom"], e["targetRateTo"]) | {"effr_date": e["effectiveDate"]}
+    return cached("wirp", 600, "CBOT futures via yahoo, NY Fed, FOMC calendar", go)
+
+
+# ---------------------------------------------------------------- another paper account
+
+def algo_track() -> dict:
+    def go():
+        j = httpx.get(settings.algo_url, timeout=10).json()
+        pts = [{"date": str(p["time"])[:10], "value": float(p["value"])} for p in j.get("live") or []]
+        if not pts:
+            raise RuntimeError("the paper account has no marks yet")
+        return pts
+    return cached("algo", 900, settings.algo_name, go)

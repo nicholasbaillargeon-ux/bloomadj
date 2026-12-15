@@ -1,8 +1,8 @@
 // Every terminal function. A screen is {name, group, sec?: needs a security, tabs?, every?: refresh seconds, flush?, run(ctx)}.
 // ctx: {el, sym, args, go(cmd, event), get(path) -> data (and prints provenance), prev: Map for tick flashes, pane}
-import { h, f, dir, put, api, qs, table, kv, tiles, seg, sec, note, plot, hbars, matrix, treemap, C, row, tipOn, showTip, hideTip } from './lib.js';
+import { h, f, dir, put, api, qs, table, kv, tiles, seg, sec, note, plot, hbars, matrix, treemap, C, row, tipOn, showTip, hideTip, onTick, flash, csvButton } from './lib.js';
 
-const S = (c, fn = 'DES') => ({ k: 'symbol', t: 'Symbol', f: v => h('button.sym', { onclick: e => { e.stopPropagation(); c.go(`${v} ${fn}`, e); } }, v.replace('=X', '').replace('=F', '')) });
+export const S = (c, fn = 'DES') => ({ k: 'symbol', t: 'Symbol', f: v => h('button.sym', { onclick: e => { e.stopPropagation(); c.go(`${v} ${fn}`, e); } }, v.replace('=X', '').replace('=F', '')) });
 const N = { k: 'name', t: 'Name', w: 'clip' };
 const pct = (k, t, tip) => ({ k, t, n: 1, f: v => f.fr(v), c: dir, tip });
 const range = (_, r) => r.hi52 > r.lo52 ? h('span.range', { title: `52-week range ${f.px(r.lo52)} to ${f.px(r.hi52)}` }, h('i', { style: { left: Math.max(0, Math.min(1, (r.last - r.lo52) / (r.hi52 - r.lo52))) * 67 + 'px' } })) : '';
@@ -13,7 +13,7 @@ const part = async (box, what, fn) => { try { box.replaceChildren(await fn()); }
 
 // ------------------------------------------------------------------ markets
 const boardScreen = id => ({
-  flush: 1, every: 20, async run(c) {
+  flush: 1, every: 180, async run(c) {          // prices stream in; this is only the safety net
     const d = await c.get('board/' + id), rows = d.groups.flatMap(g => g.rows.map(r => ({ ...r, g: g.name }))), prev = remember(c, rows);
     put(c.el, table([...Q(c), { k: 'high', t: 'High', n: 1, f: f.px }, { k: 'low', t: 'Low', n: 1, f: f.px }, { k: 'x', t: '52-week range', f: range, sort: false }, { k: 'time', t: 'Time', n: 1, f: v => v ? f.when(v) : '' }], rows, { key: 'symbol', prev, group: 'g' }));
   }
@@ -50,7 +50,7 @@ const IMAP = { every: 60, async run(c) {
 
 const SECT = { flush: 1, every: 60, async run(c) { const d = await c.get('sectors'); put(c.el, table([S(c, 'GP'), N, { k: 'last', t: 'Last', n: 1, f: f.px }, { k: 'pct', t: 'Today', n: 1, f: v => f.pc(v), c: dir }, pct('r5d', '5D'), pct('r1m', '1M'), pct('r3m', '3M'), pct('ytd', 'YTD'), pct('r12m', '12M')], d, { sort: ['pct', true] })); } };
 
-const W = { flush: 1, every: 20, async run(c) {
+const W = { flush: 1, every: 180, async run(c) {
   const d = await c.get('watch'), prev = remember(c, d);
   const inp = h('input', { placeholder: 'Symbol', 'aria-label': 'Symbol to add' }), msg = h('span.dn');
   const form = h('form.form', { style: { padding: '8px 10px 0', margin: '0 0 8px' }, onsubmit: async e => { e.preventDefault(); if (!inp.value.trim()) return; try { await api('watch/' + encodeURIComponent(inp.value.trim()), { method: 'PUT' }); c.reload(); } catch (x) { msg.textContent = x.message; } } }, inp, h('button.btn', {}, 'Add'), msg);
@@ -59,11 +59,11 @@ const W = { flush: 1, every: 20, async run(c) {
 } };
 
 // ------------------------------------------------------------------ one security
-const DES = { sec: 1, every: 30, async run(c) {
+const DES = { sec: 1, every: 300, async run(c) {
   const [q, p] = await Promise.all([c.get('quotes?symbols=' + encodeURIComponent(c.sym)), c.state.p || api(`company/${encodeURIComponent(c.sym)}/profile`).then(r => r.data).catch(e => ({ error: e.message }))]);
   c.state.p = p; const x = q[c.sym] || Object.values(q)[0]; if (!x) throw new Error(p.error || `No quote for ${c.sym}`);
   const eq = p.quoteType === 'EQUITY', ext = x.state?.startsWith('PRE') && x.pre ? ['Pre-market', x.pre, x.pre_pct] : x.post ? ['After hours', x.post, x.post_pct] : null;
-  put(c.el, h('div.head', {}, h('span.co', {}, p.longName || x.name), h('span.px', {}, f.px(x.last)), h('span.num', { class: dir(x.chg), style: { fontSize: '15px' } }, `${f.sg(x.chg)}  ${f.pc(x.pct)}`), ext && h('span.dim', {}, `${ext[0]} `, h('span.num', { class: dir(ext[2]) }, `${f.px(ext[1])} ${f.pc(ext[2])}`)), h('button.btn', { onclick: async e => { e.target.disabled = true; await api('watch/' + encodeURIComponent(c.sym), { method: 'PUT' }).catch(() => 0); e.target.textContent = 'On watchlist'; } }, 'Watch')),
+  put(c.el, h('div.head', {}, h('span.co', {}, p.longName || x.name), (() => { const px = h('span.px', {}, f.px(x.last)), ch = h('span.num', { class: dir(x.chg), style: { fontSize: '15px' } }, `${f.sg(x.chg)}  ${f.pc(x.pct)}`); let was = x.last; onTick(x.symbol, px, q => { if (q.last == null) return; px.textContent = f.px(q.last); ch.textContent = `${f.sg(q.chg)}  ${f.pc(q.pct)}`; ch.className = 'num ' + dir(q.chg); if (q.last !== was) flash(px, q.last > was); was = q.last; }); return [px, ch]; })(), ext && h('span.dim', {}, `${ext[0]} `, h('span.num', { class: dir(ext[2]) }, `${f.px(ext[1])} ${f.pc(ext[2])}`)), h('button.btn', { onclick: async e => { e.target.disabled = true; await api('watch/' + encodeURIComponent(c.sym), { method: 'PUT' }).catch(() => 0); e.target.textContent = 'On watchlist'; } }, 'Watch')),
     h('div.cols.two', {},
       sec('Trading', kv([['Open', f.px(x.open)], ['Day range', `${f.px(x.low)} – ${f.px(x.high)}`], ['52-week range', `${f.px(x.lo52)} – ${f.px(x.hi52)}`], ['Previous close', f.px(x.prev)], ['Bid / ask', x.bid && x.ask ? `${f.px(x.bid)} / ${f.px(x.ask)}` : null], ['Volume', f.big(x.volume)], ['Average volume', f.big(x.adv)], ['Exchange', x.exchange], ['Currency', x.ccy], ['Next earnings', p.earningsTimestampStart ? f.day(p.earningsTimestampStart) : null]])),
       eq && sec('Valuation', kv([['Market cap', f.big(x.mcap)], ['Enterprise value', f.big(p.enterpriseValue)], ['P/E trailing', f.n(p.trailingPE, 1)], ['P/E forward', f.n(p.forwardPE, 1)], ['EV / EBITDA', f.n(p.enterpriseToEbitda, 1)], ['Price / sales', f.n(p.priceToSalesTrailing12Months, 1)], ['Price / book', f.n(p.priceToBook, 1)], ['Dividend yield', p.dividendYield != null ? f.n(p.dividendYield) + '%' : null], ['Beta', f.n(p.beta)]])),
@@ -73,15 +73,15 @@ const DES = { sec: 1, every: 30, async run(c) {
     p.error && note(`Company profile unavailable: ${p.error}`));
 } };
 
-const GP = { sec: 1, flush: 1, async run(c) {
-  const st = c.state; st.span ||= '1Y'; st.on ||= { sma50: 1, sma200: 1 }; st.low ??= 'rsi';
+const GP = { sec: 1, flush: 1, keep: ['span', 'on', 'low'], async run(c) {
+  const st = c.state; st.span ||= '1Y'; st.on ||= { sma50: 1, sma200: 1, ev: 1 }; st.low ??= 'rsi';
   const r = await c.get(`bars/${encodeURIComponent(c.sym)}?span=${st.span}`), LC = window.LightweightCharts, B = r.bars;
   c.dispose?.(); if (!B.length) throw new Error('No bars in this window');
   const main = h('div.c'), lab = h('div.lab'), low = h('div.s'), llab = h('div.lab'); main.append(lab); low.append(llab);
   const ind = !r.intraday;
   const tog = (k, t) => h('button', { type: 'button', 'aria-pressed': String(!!st.on[k]), onclick: () => { st.on[k] = !st.on[k]; c.reload(); } }, t);
   put(c.el, h('div.gp', {}, h('div.tools', {}, seg(['1D', '5D', '1M', '6M', 'YTD', '1Y', '3Y', '5Y', 'MAX'].map(x => [x, x]), st.span, v => { st.span = v; c.reload(); }, 'Range'),
-    ind && h('div.seg', { role: 'group', 'aria-label': 'Overlays' }, tog('ema20', 'EMA20'), tog('sma50', 'SMA50'), tog('sma200', 'SMA200'), tog('bb', 'BBANDS'), tog('log', 'LOG')),
+    ind && h('div.seg', { role: 'group', 'aria-label': 'Overlays' }, tog('ema20', 'EMA20'), tog('sma50', 'SMA50'), tog('sma200', 'SMA200'), tog('bb', 'BBANDS'), tog('ev', 'EVENTS'), tog('log', 'LOG')),
     ind && seg([['rsi', 'RSI'], ['macd', 'MACD'], ['', 'OFF']], st.low, v => { st.low = v; c.reload(); }, 'Lower study')), main, ind && st.low && low));
   const opt = { layout: { background: { color: 'transparent' }, textColor: '#a3a69f', fontFamily: 'Mono', fontSize: 11, attributionLogo: true }, grid: { vertLines: { color: '#14181d' }, horzLines: { color: '#14181d' } }, rightPriceScale: { borderColor: '#333c46', minimumWidth: 66 }, timeScale: { borderColor: '#333c46', timeVisible: r.intraday, secondsVisible: false }, crosshair: { mode: 0 }, autoSize: true };
   const ch = LC.createChart(main, opt), cd = ch.addCandlestickSeries({ upColor: '#3ecf7c', downColor: '#ff6b61', borderVisible: false, wickUpColor: '#3ecf7c', wickDownColor: '#ff6b61', priceFormat: B.at(-1).close < 5 ? { type: 'price', precision: 4, minMove: .0001 } : undefined });
@@ -94,8 +94,14 @@ const GP = { sec: 1, flush: 1, async run(c) {
     if (st.low === 'rsi') { const x = line(l, 'rsi', C[4], { autoscaleInfoProvider: () => ({ priceRange: { minValue: 10, maxValue: 90 } }) }); for (const v of [30, 70]) x.createPriceLine({ price: v, color: '#7d827f', lineWidth: 1, lineStyle: 2, axisLabelVisible: true }); }
     else { const hs = l.addHistogramSeries({ priceLineVisible: false, lastValueVisible: false }); hs.setData(B.map((b, i) => ({ time: b.time, value: r.overlays.macd_hist[i] ?? undefined, color: r.overlays.macd_hist[i] >= 0 ? '#1d7a4a' : '#9a3a34' }))); line(l, 'macd', C[1]); line(l, 'macd_signal', C[0]); }
     let busy = 0; const link = (a, b) => a.timeScale().subscribeVisibleLogicalRangeChange(v => { if (busy || !v) return; busy = 1; b.timeScale().setVisibleLogicalRange(v); busy = 0; }); link(ch, l); link(l, ch); }
+  const ev = new Map();
+  if (ind && st.on.ev) api('events/' + encodeURIComponent(c.sym)).then(({ data }) => { if (!main.isConnected || !c.dispose) return;
+    for (const e of data) { if (e.date < B[0].time || e.date > B.at(-1).time) continue; const t = B.find(b => b.time >= e.date).time; ev.set(t, [...(ev.get(t) || []), e]); }       // an event on a closed day belongs to the next session
+    const K = { earnings: ['E', C[0], 'aboveBar'], dividend: ['D', C[2], 'belowBar'], split: ['S', C[5], 'belowBar'] }, many = ev.size > 45;
+    cd.setMarkers([...ev].sort((a, b) => a[0] < b[0] ? -1 : 1).flatMap(([t, es]) => es.map(e => ({ time: t, position: K[e.kind][2], color: K[e.kind][1], shape: 'circle', size: many ? .4 : .8, text: many ? '' : K[e.kind][0] })))); }).catch(() => 0);
+  const told = e => e.kind === 'earnings' ? `Earnings${e.after_close ? ' after close' : ''}: EPS ${f.n(e.value)} against ${f.n(e.estimate)} expected` : e.kind === 'dividend' ? `Dividend ${f.n(e.value, 4).replace(/0{1,2}$/, '')}` : `Split ${f.n(e.value)} for 1`;
   const at = new Map(B.map((b, i) => [typeof b.time === 'string' ? b.time : +b.time, i]));
-  const say = i => { const b = B[i], p = B[i - 1]?.close, d = p ? (b.close / p - 1) * 100 : null; lab.replaceChildren(h('span', {}, `O ${f.px(b.open)}  H ${f.px(b.high)}  L ${f.px(b.low)}  C ${f.px(b.close)}  `), h('span', { class: dir(d) }, f.pc(d)), h('span', {}, `  V ${f.big(b.volume)}`), h('div.legend', {}, drawn.map(([t, k, col]) => h('span', {}, h('i', { style: { background: col } }), `${t} ${f.px(r.overlays[k][i])}`))));
+  const say = i => { const b = B[i], p = B[i - 1]?.close, d = p ? (b.close / p - 1) * 100 : null; lab.replaceChildren(h('span', {}, `O ${f.px(b.open)}  H ${f.px(b.high)}  L ${f.px(b.low)}  C ${f.px(b.close)}  `), h('span', { class: dir(d) }, f.pc(d)), h('span', {}, `  V ${f.big(b.volume)}`), h('div.legend', {}, drawn.map(([t, k, col]) => h('span', {}, h('i', { style: { background: col } }), `${t} ${f.px(r.overlays[k][i])}`))), ...(ev.get(b.time) || []).map(e => h('div.amber', {}, told(e))));
     llab.textContent = !ind ? '' : st.low === 'rsi' ? `RSI 14  ${f.n(r.overlays.rsi[i], 1)}` : `MACD 12 26 9  ${f.n(r.overlays.macd[i])}  signal ${f.n(r.overlays.macd_signal[i])}`; };
   say(B.length - 1); ch.subscribeCrosshairMove(e => { const t = e.time && (typeof e.time === 'object' ? `${e.time.year}-${String(e.time.month).padStart(2, 0)}-${String(e.time.day).padStart(2, 0)}` : e.time), i = at.get(t); say(i ?? B.length - 1); });
   ch.timeScale().fitContent(); c.dispose = () => { charts.forEach(x => x.remove()); c.dispose = null; };
@@ -103,7 +109,7 @@ const GP = { sec: 1, flush: 1, async run(c) {
 
 const HP = { sec: 1, flush: 1, async run(c) { const d = await c.get(`bars/${encodeURIComponent(c.sym)}?span=1Y&adjusted=false`), b = d.bars; put(c.el, table([{ k: 'time', t: 'Date', f: f.day }, ...['open', 'high', 'low', 'close'].map(k => ({ k, t: k[0].toUpperCase() + k.slice(1), n: 1, f: f.px })), { k: 'p', t: '% chg', n: 1, f: v => f.pc(v), c: dir }, { k: 'volume', t: 'Volume', n: 1, f: f.big }], b.map((x, i) => ({ ...x, p: i ? (x.close / b[i - 1].close - 1) * 100 : null })).reverse())); } };
 
-const FA = { sec: 1, async run(c) {
+const FA = { sec: 1, keep: ['q'], async run(c) {
   const q = !!c.state.q, d = await c.get(`company/${encodeURIComponent(c.sym)}/financials?quarterly=${q}`), v = (s, l) => d[s].rows.find(r => r.label === l)?.values;
   const fm = l => x => /EPS/.test(l) ? f.n(x) : f.big(x), rev = v('income', 'Total Revenue'), ni = v('income', 'Net Income');
   const chart = (t, y) => y && d.income.periods.length > 1 && sec(t, colchart(d.income.periods, y));
@@ -123,7 +129,6 @@ const ANR = { sec: 1, async run(c) {
 } };
 
 const HDS = { sec: 1, async run(c) { const d = await c.get(`company/${encodeURIComponent(c.sym)}/holders`), m = d.major; put(c.el, tiles([['Institutions hold', f.pf(m.institutionsPercentHeld)], ['Insiders hold', f.pf(m.insidersPercentHeld, 2)], ['Institutions', f.n(m.institutionsCount, 0)]]), h('div.gap', {}, table([{ k: 'Holder', t: 'Holder' }, { k: 'pctHeld', t: '% held', n: 1, f: v => f.pf(v, 2) }, { k: 'Shares', t: 'Shares', n: 1, f: f.big }, { k: 'Value', t: 'Value', n: 1, f: f.big }, { k: 'pctChange', t: 'Position chg', n: 1, f: v => f.fr(v), c: dir }, { k: 'Date Reported', t: 'Reported', n: 1, f: f.day }], d.institutions))); } };
-const CF = { sec: 1, flush: 1, async run(c) { const d = await c.get(`company/${encodeURIComponent(c.sym)}/filings`); put(c.el, table([{ k: 'date', t: 'Filed', f: f.day }, { k: 'type', t: 'Form', c: () => 'amber mono' }, { k: 'title', t: 'Document', w: 'wrap', f: (v, r) => r.url?.startsWith('http') ? h('a', { href: r.url, target: '_blank', rel: 'noopener noreferrer' }, v) : v }], d)); } };
 const CN = { sec: 1, flush: 1, every: 300, async run(c) { const d = await c.get(`company/${encodeURIComponent(c.sym)}/news`); put(c.el, d.items.length ? newsList(d.items) : h('div.msg', {}, h('b', {}, 'No recent headlines'), `Nothing published about ${c.sym} lately.`)); } };
 const TOP = { flush: 1, every: 120, async run(c) {
   const d = await c.get('news'), src = [...new Set(d.items.map(i => i.source))], cur = c.state.src || '';
@@ -139,7 +144,7 @@ const OMON = { sec: 1, flush: 1, async run(c) {
   put(c.el, h('div', { style: { padding: '10px' } }, h('div.form', {}, h('label', {}, 'Expiry', h('select', { onchange: e => { c.state.exp = e.target.value; c.reload(); } }, d.expiries.map(e => h('option', { value: e, selected: e === d.expiry }, f.day(e))))), h('button.btn', { onclick: () => { c.state.all = !c.state.all; c.reload(); } }, c.state.all ? 'Show near strikes' : 'Show all strikes')),
     tiles([['Spot', f.px(d.spot)], ['At-the-money vol', f.pf(d.atm_iv)], ['Expected move', d.expected_move ? '±' + f.px(d.expected_move) : '–', '', d.expected_move ? `±${f.pf(d.expected_move / d.spot)} by expiry` : ''], ['Put/call OI', f.n(d.pc_oi)], ['Max pain', f.px(d.max_pain), '', '', 'The expiry price at which option holders collect the least']]),
     sm.length > 3 && h('div.gap', {}, sec('Volatility smile', plot({ x: sm.map(p => p.k), series: [{ name: 'Implied vol', y: sm.map(p => p.v * 100), color: C[1] }], yf: v => f.n(v, 1) + '%', xf: v => 'Strike ' + f.px(v), xtf: v => f.n(v, 0), height: 150, v: [[d.spot, 'Spot']] }), note('Out-of-the-money puts below spot, calls above. Solved here from bid/ask midpoints, not copied from the feed.')))),
-    h('div.scroll', {}, h('table.chain', {}, h('thead', {}, h('tr', {}, H.map(x => h('th.n', {}, x)), h('th', { style: { textAlign: 'center' } }, 'Calls · Strike · Puts'), [...H].reverse().map(x => h('th.n', {}, x)))), h('tbody', {}, rows.map(r => h('tr', {}, cells(r.call, r.strike < d.spot), h('td.k', {}, h('button', { title: 'Price this strike', onclick: e => c.go(`${c.sym} OVME ${r.strike} ${d.expiry}`, e) }, f.n(r.strike, r.strike % 1 ? 2 : 0))), cells(r.put, r.strike > d.spot, 1)))))));
+    h('div.scroll', {}, h('table.chain', {}, h('thead', {}, h('tr', {}, H.map(x => h('th.n', {}, x)), h('th', { style: { textAlign: 'center' } }, 'Calls · Strike · Puts', csvButton([{ k: 'strike', t: 'Strike' }, ...['call', 'put'].flatMap(s => ['bid', 'ask', 'last', 'iv', 'delta', 'gamma', 'theta', 'vega', 'volume', 'oi'].map(k => ({ k: `${s}_${k}`, t: `${s} ${k}` })))], () => d.rows.map(r => Object.fromEntries([['strike', r.strike], ...['call', 'put'].flatMap(s => Object.entries(r[s] || {}).map(([k, v]) => [`${s}_${k}`, v]))])))), [...H].reverse().map(x => h('th.n', {}, x)))), h('tbody', {}, rows.map(r => h('tr', {}, cells(r.call, r.strike < d.spot), h('td.k', {}, h('button', { title: 'Price this strike', onclick: e => c.go(`${c.sym} OVME ${r.strike} ${d.expiry}`, e) }, f.n(r.strike, r.strike % 1 ? 2 : 0))), cells(r.put, r.strike > d.spot, 1)))))));
 } };
 
 const field = (label, name, value, extra = {}) => h('label', {}, label, h('input', { name, value: value ?? '', inputMode: extra.text ? null : 'decimal', ...extra }));
@@ -283,17 +288,18 @@ const BTR = { async run(c) {
 
 // ------------------------------------------------------------------ system
 const FEED = { every: 15, async run(c) { const r = await api('health'); c.meta({ source: 'terminal', as_of: Date.now() / 1000 }); put(c.el, tiles([['Price lake', f.day(r.lake_bar), '', 'newest SPY bar'], ['Screened symbols', f.n(r.screen_symbols, 0)], ['Backtest report', r.suite ? 'Ready' : 'Not run'], ['Up for', f.n(r.uptime / 3600, 1) + ' h']]), h('div.gap', {}, r.feeds.length ? table([{ k: 'source', t: 'Feed' }, { k: 'up', t: 'State', f: v => v ? 'Answering' : 'Down', c: v => v ? 'up' : 'dn' }, { k: 'last_ok', t: 'Last good', n: 1, f: v => v ? f.when(v) : 'never' }, { k: 'ms', t: 'Took', n: 1, f: v => v + ' ms' }, { k: 'ok', t: 'OK', n: 1 }, { k: 'fail', t: 'Failed', n: 1 }, { k: 'error', t: 'Last error', w: 'wrap', c: () => 'dim' }], r.feeds) : note('No feed has been called since the server started.'))); } };
-const HELP = { async run(c) { put(c.el, sec('How the command line works', kv([['AAPL', 'company page'], ['AAPL GP', 'a function on a security'], ['GP', 'the same function, on this pane\'s security'], ['BT SMA_CROSS QQQ', 'function first, then its inputs'], ['7', 'item 7 of the menu on screen'], ['W US', 'the ticker W, where W is also a function']])), h('div.gap', {}), menu(c, null)); } };
+const HELP = { async run(c) { put(c.el, sec('How the command line works', kv([['AAPL', 'company page'], ['AAPL GP', 'a function on a security'], ['GP', 'the same function, on this pane\'s security'], ['BT SMA_CROSS QQQ', 'function first, then its inputs'], ['7', 'item 7 of the menu on screen'], ['W US', 'the ticker W, where W is also a function'], ['why is NVDA down today?', 'plain English goes to ASK'], ['∞ in a pane\'s title bar', 'links panes, so they follow one security']])), h('div.gap', {}), menu(c, null)); } };
 const menu = (c, g) => { let i = 0; const items = []; const ul = h('ul.menu', {}, GROUPS.filter(x => !g || x === g).map(G => h('li', {}, h('h2', {}, G), Object.entries(FN).filter(([, x]) => x.group === G).map(([k, x]) => { const n = ++i, run = e => c.go((x.sec && c.sym ? c.sym + ' ' : '') + k, e); items.push(run); return h('button', { onclick: run }, h('span.i', {}, n), h('span.c', {}, k), h('span', {}, x.name)); })))); c.pane.items = items; return ul; };
 const MENU = { async run(c) { const g = GROUPS.find(x => x.toUpperCase() === c.args[0]); put(c.el, menu(c, g), h('div.gap', {}), note('Click a function, or type its number and press Enter.')); } };
 
+import { ASK, LIVE, ALRT, LAYT, WIRP, RV, CF } from './more.js';
 export const GROUPS = ['Markets', 'Security', 'Macro', 'Quant', 'Portfolio', 'System'];
 const def = (name, group, x) => ({ ...x, name, group });
 export const FN = {
   HOME: def('Market monitor', 'Markets', HOME), WEI: def('World equity indices', 'Markets', boardScreen('WEI')), FUT: def('Index and rate futures', 'Markets', boardScreen('FUT')), FXC: def('Currencies', 'Markets', boardScreen('FXC')), GLCO: def('Commodities', 'Markets', boardScreen('GLCO')), CRYP: def('Crypto', 'Markets', boardScreen('CRYP')), MOST: def('Movers', 'Markets', MOST), IMAP: def('Market heatmap', 'Markets', IMAP), SECT: def('Sector performance', 'Markets', SECT), TOP: def('Top news', 'Markets', TOP),
-  DES: def('Description and quote', 'Security', DES), GP: def('Price chart', 'Security', GP), HP: def('Historical prices', 'Security', HP), FA: def('Financial statements', 'Security', FA), ANR: def('Analyst ratings', 'Security', ANR), HDS: def('Holders', 'Security', HDS), CN: def('Company news', 'Security', CN), CF: def('Filings', 'Security', CF), OMON: def('Option chain', 'Security', OMON), OVME: def('Option pricer', 'Security', OVME),
-  GC: def('Treasury yield curve', 'Macro', GC), YAS: def('Bond calculator', 'Macro', YAS), ECO: def('Economic calendar', 'Macro', ECO), ERN: def('Earnings calendar', 'Macro', ERN),
-  EQS: def('Screener', 'Quant', EQS), COMP: def('Compare returns', 'Quant', COMP), CORR: def('Correlation matrix', 'Quant', CORR), BT: def('Backtest', 'Quant', BT), BTR: def('Backtest report', 'Quant', BTR),
-  W: def('Watchlist', 'Portfolio', W), PORT: def('Portfolio and risk', 'Portfolio', PORT), OPT: def('Optimiser', 'Portfolio', OPT),
-  FEED: def('Feed status', 'System', FEED), HELP: def('Help and all functions', 'System', HELP), MENU: def('Menu', '', MENU),
+  DES: def('Description and quote', 'Security', DES), GP: def('Price chart', 'Security', GP), HP: def('Historical prices', 'Security', HP), FA: def('Financial statements', 'Security', FA), ANR: def('Analyst ratings', 'Security', ANR), RV: def('Relative value', 'Security', RV), HDS: def('Holders', 'Security', HDS), CN: def('Company news', 'Security', CN), CF: def('Filings', 'Security', CF), OMON: def('Option chain', 'Security', OMON), OVME: def('Option pricer', 'Security', OVME),
+  GC: def('Treasury yield curve', 'Macro', GC), WIRP: def('Fed rate odds', 'Macro', WIRP), YAS: def('Bond calculator', 'Macro', YAS), ECO: def('Economic calendar', 'Macro', ECO), ERN: def('Earnings calendar', 'Macro', ERN),
+  EQS: def('Screener', 'Quant', EQS), COMP: def('Compare returns', 'Quant', COMP), CORR: def('Correlation matrix', 'Quant', CORR), BT: def('Backtest', 'Quant', BT), BTR: def('Backtest report', 'Quant', BTR), LIVE: def('Forward test', 'Quant', LIVE),
+  W: def('Watchlist', 'Portfolio', W), PORT: def('Portfolio and risk', 'Portfolio', PORT), ALRT: def('Alerts', 'Portfolio', ALRT), OPT: def('Optimiser', 'Portfolio', OPT),
+  ASK: def('Ask a question', 'System', ASK), LAYT: def('Saved layouts', 'System', LAYT), FEED: def('Feed status', 'System', FEED), HELP: def('Help and all functions', 'System', HELP), MENU: def('Menu', '', MENU),
 };

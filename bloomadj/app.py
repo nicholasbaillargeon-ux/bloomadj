@@ -1,6 +1,7 @@
 """HTTP API and static UI. Handlers are plain functions, so FastAPI runs them in worker threads."""
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import subprocess
@@ -13,19 +14,21 @@ from pathlib import Path
 import pandas as pd
 from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import backtest, cache, derivs, feeds, indicators as ta, optimize, risk, screen, stats, store, suite
+from . import alerts, ask, backtest, cache, demo, derivs, feeds, filings, indicators as ta, layouts, live, llm, risk, screen, sessions, stats, store, suite
 from .cache import FeedError, clean
 from .config import BadInput, norm_symbol, norm_symbols, settings
 from .lake import bar_time, load, source_of
 from .strategies import REGISTRY
+from .stream import hub
 
 STATIC = Path(__file__).parent / "static"
 STARTED = time.time()
 _screen_proc: subprocess.Popen | None = None
+_live_proc: subprocess.Popen | None = None
 
 
 def J(x, status: int = 200) -> Response:
@@ -33,12 +36,14 @@ def J(x, status: int = 200) -> Response:
 
 
 def local(data, source: str, as_of=None) -> Response:
+    if settings.demo and source.startswith(("lake", "daily", "model")):
+        source = "simulated data"
     return J({"data": data, "meta": {"source": source, "as_of": as_of or time.time(), "stale": False, "error": None}})
 
 
 def _keep_screen_fresh() -> None:
-    """Rebuild the market screen in a child process whenever the lake has moved past it."""
-    global _screen_proc
+    """Whenever the lake has a new bar: rebuild the market screen, and write down the forward test's signals."""
+    global _screen_proc, _live_proc
     while True:
         try:
             t = screen.table()
@@ -47,20 +52,48 @@ def _keep_screen_fresh() -> None:
                 _screen_proc = subprocess.Popen([sys.executable, "-W", "ignore", "-m", "bloomadj.screen"])
         except Exception as ex:
             print("screen refresh:", ex, file=sys.stderr)
-        time.sleep(1800)
+        try:
+            newest = load("SPY").index[-1]
+            have = {r["strategy"] for r in live.rows() if r["bar"] == newest.strftime("%Y-%m-%d")}
+            started = bool(live.rows())
+            # A late bar still gets its row, so a missed day shows; before the first on-time signal there is nothing to miss
+            if len(have) < len(REGISTRY) and (started or time.time() < sessions.open_after(newest)) and (_live_proc is None or _live_proc.poll() is not None):
+                _live_proc = subprocess.Popen([sys.executable, "-W", "ignore", "-m", "bloomadj.live"])
+        except Exception as ex:
+            print("forward test:", ex, file=sys.stderr)
+        time.sleep(900)
+
+
+def _watch_alerts() -> None:
+    alerts.listeners.append(lambda row: hub.announce({"alert": row}))
+    while True:
+        try:
+            alerts.check()
+        except Exception as ex:
+            print("alerts:", ex, file=sys.stderr)
+        time.sleep(60)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     cache.prune()
+    if settings.demo:
+        await asyncio.to_thread(demo.build)
     if not settings.offline:
         threading.Thread(target=_keep_screen_fresh, daemon=True).start()
+        threading.Thread(target=_watch_alerts, daemon=True).start()
+    loop = asyncio.create_task(hub.run())
     yield
-    if _screen_proc and _screen_proc.poll() is None:
-        _screen_proc.terminate()
+    loop.cancel()
+    for p in (_screen_proc, _live_proc):
+        if p and p.poll() is None:
+            p.terminate()
 
 
 app = FastAPI(title="bloomadj", lifespan=lifespan, docs_url="/api/docs", openapi_url="/api/openapi.json", redoc_url=None)
+
+
+DEMO_POST = {"/api/option", "/api/bond", "/api/backtest"}       # calculations that store nothing
 
 
 @app.middleware("http")
@@ -69,6 +102,8 @@ async def headers(req: Request, call_next):
     origin = req.headers.get("origin")
     if req.method not in ("GET", "HEAD", "OPTIONS") and origin and origin.split("://", 1)[-1] != req.headers.get("host"):
         return J({"error": "cross-origin write refused"}, 403)
+    if settings.demo and req.method not in ("GET", "HEAD", "OPTIONS") and req.url.path not in DEMO_POST and not req.url.path.startswith("/api/stream/"):
+        return J({"error": "The public demo is read-only. Run your own copy to save things."}, 403)
     r = await call_next(req)
     r.headers["X-Content-Type-Options"] = "nosniff"
     r.headers["Referrer-Policy"] = "no-referrer"
@@ -105,6 +140,8 @@ async def _crash(_, ex):
 
 @app.get("/")
 def index():
+    if settings.demo:         # tells the page before it draws, so no pane opens on a function the demo lacks
+        return Response((STATIC / "index.html").read_text().replace("<html", "<html data-demo", 1).replace("AAPL GP", "NVLO GP"), media_type="text/html")
     return FileResponse(STATIC / "index.html")
 
 
@@ -116,7 +153,7 @@ def health():
     except Exception:
         bar = None
     return J({"ok": bar is not None, "uptime": time.time() - STARTED, "lake_bar": bar, "screen_symbols": 0 if t is None else len(t),
-              "suite": suite.path().exists(), "feeds": list(cache.feed_log.values())})
+              "suite": suite.path().exists(), "demo": settings.demo, "llm": llm.ready(), "push": bool(settings.ntfy_topic), "feeds": list(cache.feed_log.values())})
 
 
 @app.get("/api/search")
@@ -205,7 +242,7 @@ def bars(sym: str, span: str = Query("1Y", pattern="^(1D|5D|1M|6M|YTD|1Y|3Y|5Y|M
     if span in feeds.INTERVALS:
         r = feeds.intraday(sym, span)
         return J({"data": {"symbol": sym, "intraday": True, "bars": r["data"], "overlays": {}}, "meta": r["meta"]})
-    d, live = with_today(sym, load(sym))
+    d, live_bar = with_today(sym, load(sym))
     last = d.index[-1]
     start = {"6M": last - pd.DateOffset(months=6), "YTD": pd.Timestamp(last.year, 1, 1), "1Y": last - pd.DateOffset(years=1),
              "3Y": last - pd.DateOffset(years=3), "5Y": last - pd.DateOffset(years=5), "MAX": d.index[0]}[span]
@@ -223,7 +260,7 @@ def bars(sym: str, span: str = Query("1Y", pattern="^(1D|5D|1M|6M|YTD|1Y|3Y|5Y|M
                        "bars": [{"time": t, "open": o, "high": h, "low": l, "close": k, "volume": q} for t, o, h, l, k, q in
                                 zip(days, v["open"], v["high"], v["low"], v["close"], v["volume"])],
                        "overlays": {k: s.loc[start:].round(5).tolist() for k, s in over.items()}},
-              "meta": {"source": source_of(sym) + (" + live quote" if live else ""), "as_of": time.time() if live else bar_time(last), "stale": False, "error": None}})
+              "meta": {"source": "simulated data" if settings.demo else source_of(sym) + (" + live quote" if live_bar else ""), "as_of": time.time() if live_bar else bar_time(last), "stale": False, "error": None}})
 
 
 @app.get("/api/company/{sym}/{what}")
@@ -358,8 +395,14 @@ _bt_slots = threading.BoundedSemaphore(2)    # four cores, and everything else h
 
 @app.post("/api/backtest")
 def run_backtest(b: BacktestIn):
-    with _bt_slots:
+    if settings.demo and b.strategy.startswith("ml_"):
+        raise BadInput("the machine-learning strategies are too heavy for the public demo; see BTR for their results")
+    if not _bt_slots.acquire(timeout=20):
+        raise BadInput("two backtests are already running; try again in a moment")
+    try:
         d = backtest.report(b.strategy, b.symbols, b.params, b.start or None, b.end or None, b.cost_bps)
+    finally:
+        _bt_slots.release()
     ex = d.pop("_excess")
     if b.strategy != "buy_hold":
         store.record_trial(b.strategy, {"symbols": d["symbols"], "params": d["params"], "start": b.start, "end": b.end, "cost": b.cost_bps}, d["sharpe_daily"])
@@ -406,7 +449,7 @@ def watch_del(sym: str):
     return J({"ok": True})
 
 
-SAMPLE = {"SPY": 60, "QQQ": 25, "AAPL": 40, "JPM": 35, "XOM": 60, "TLT": 120, "GLD": 30}
+SAMPLE = demo.HOLD if settings.demo else {"SPY": 60, "QQQ": 25, "AAPL": 40, "JPM": 35, "XOM": 60, "TLT": 120, "GLD": 30}
 
 
 @app.get("/api/portfolio")
@@ -450,12 +493,174 @@ def set_position(p: PositionIn):
     return J({"ok": True})
 
 
+# ---------------------------------------------------------------- forward test
+
+@app.get("/api/live")
+def live_track():
+    if settings.demo:
+        raise FeedError(demo.OFF)
+    algo, note = None, None
+    if settings.algo_url:
+        try:
+            algo = feeds.algo_track()["data"]
+        except FeedError as ex:
+            note = str(ex)
+    try:
+        bt = {s["id"]: s["default"]["full"]["sharpe"] for s in json.loads(suite.path().read_text())["strategies"]}
+    except (OSError, ValueError, KeyError):
+        bt = {}
+    d = live.track(bt, algo, settings.algo_name)
+    return local({**d, "algo_error": note, "next_open": sessions.upcoming_open(time.time())}, "signal ledger, daily closes", bar_time(d["lake_bar"]))
+
+
+# ---------------------------------------------------------------- rates, peers, events, filings
+
+@app.get("/api/wirp")
+def wirp():
+    return J(feeds.fed_path())
+
+
+@app.get("/api/peers/{sym}")
+def peers(sym: str, symbols: str = Query("", max_length=150)):
+    return J(feeds.peers(norm_symbol(sym), norm_symbols(symbols, 9) if symbols.strip() else []))
+
+
+@app.get("/api/events/{sym}")
+def events(sym: str):
+    return J(feeds.events(norm_symbol(sym)))
+
+
+_FID = Query(pattern=r"^\d{10}-\d{2}-\d{6}$")
+
+
+@app.get("/api/filing/{sym}")
+def filing(sym: str, id: str = _FID):
+    r = filings.changes(norm_symbol(sym), id)
+    return J({**r, "llm": llm.ready()})
+
+
+@app.get("/api/filing/{sym}/summary")
+def filing_summary(sym: str, id: str = _FID):
+    if not llm.ready():
+        raise BadInput(llm.SETUP.replace("ASK needs", "Summaries need"))
+    with _llm_slots:
+        return J(filings.summary(norm_symbol(sym), id))
+
+
+# ---------------------------------------------------------------- ask
+
+class Turn(BaseModel):
+    q: str = Field(max_length=600)
+    a: str = Field(max_length=6000)
+
+
+class AskIn(BaseModel):
+    question: str = Field(min_length=2, max_length=600)
+    history: list[Turn] = Field([], max_length=6)
+
+
+_llm_slots = threading.BoundedSemaphore(2)
+
+
+@app.post("/api/ask")
+def ask_question(a: AskIn):
+    """Newline-delimited JSON: a line for each panel it opens, then the answer."""
+    if not llm.ready():
+        raise BadInput(llm.SETUP)
+
+    def lines():
+        with _llm_slots:
+            try:
+                for x in ask.answer(a.question.strip(), [t.model_dump() for t in a.history]):
+                    yield json.dumps(clean(x)) + "\n"
+            except Exception as ex:
+                yield json.dumps({"error": str(ex) if isinstance(ex, (FeedError, BadInput)) else f"internal error: {type(ex).__name__}"}) + "\n"
+    return StreamingResponse(lines(), media_type="application/x-ndjson", headers={"X-Accel-Buffering": "no"})
+
+
+# ---------------------------------------------------------------- alerts
+
+class AlertIn(BaseModel):
+    kind: str = Field(max_length=10)
+    symbol: str | None = Field(None, max_length=15)
+    op: str = Field("", max_length=1)
+    value: float | None = Field(None, allow_inf_nan=False, le=1e9)
+    rules: str = Field("", max_length=400)
+
+
+@app.get("/api/alerts")
+def alert_list():
+    if settings.demo:
+        raise FeedError(demo.OFF)
+    return local(alerts.listing(), "terminal")
+
+
+@app.post("/api/alerts")
+def alert_add(a: AlertIn):
+    return J(alerts.add(a.kind, a.symbol, a.op, a.value, a.rules))
+
+
+@app.post("/api/alerts/test")
+def alert_test():
+    return J(alerts.fire(None, "Test alert", "If this is on your phone, push works."))
+
+
+@app.delete("/api/alerts/{i}")
+def alert_del(i: int):
+    alerts.remove(i)
+    return J({"ok": True})
+
+
+# ---------------------------------------------------------------- layouts
+
+class LayoutIn(BaseModel):
+    count: int
+    cmds: list[str] = Field(max_length=6)
+    links: list[str] = Field([], max_length=6)
+
+
+@app.get("/api/layouts")
+def layout_list():
+    return local(layouts.listing(), "terminal")
+
+
+@app.put("/api/layouts/{name}")
+def layout_save(name: str, b: LayoutIn):
+    layouts.save(name, b.count, b.cmds, b.links)
+    return J({"ok": True})
+
+
+@app.delete("/api/layouts/{name}")
+def layout_del(name: str):
+    layouts.remove(name)
+    return J({"ok": True})
+
+
+# ---------------------------------------------------------------- streaming quotes
+
+_CID = r"^[a-z0-9]{8,40}$"
+
+
+class WatchIn(BaseModel):
+    symbols: str = Field(max_length=4000)
+
+
+@app.get("/api/stream")
+async def stream(id: str = Query(pattern=_CID), symbols: str = Query(max_length=4000)):
+    return StreamingResponse(hub.feed(id, norm_symbols(symbols, 300)), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
+
+
+@app.put("/api/stream/{cid}")
+async def stream_watch(cid: str, w: WatchIn):
+    return J({"ok": hub.watch(cid, norm_symbols(w.symbols, 300))})
+
+
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 
 def main() -> None:
     import uvicorn
-    uvicorn.run(app, host=settings.host, port=settings.port, log_level="warning", proxy_headers=False)
+    uvicorn.run(app, host=settings.host, port=settings.port, log_level="warning", proxy_headers=False, timeout_graceful_shutdown=3)     # open streams never finish on their own
 
 
 if __name__ == "__main__":

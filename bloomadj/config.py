@@ -16,6 +16,7 @@ def _load_dotenv(path: Path) -> None:
         line = line.strip()
         if line and not line.startswith("#") and "=" in line:
             k, v = line.split("=", 1)
+            v = v.split(" #", 1)[0]
             os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
 
@@ -27,9 +28,26 @@ class Settings:
     lake_dir: Path = field(default_factory=lambda: Path(
         os.environ.get("BA_LAKE_DIR", str(Path.home() / "market-lab/data/lake"))))
     data_dir: Path = field(default_factory=lambda: Path(os.environ.get("BA_DATA_DIR", str(ROOT / "data"))))
-    host: str = os.environ.get("BA_HOST", "0.0.0.0")
+    host: str = os.environ.get("BA_HOST", "127.0.0.1")
     port: int = int(os.environ.get("BA_PORT", "8150"))
-    offline: bool = os.environ.get("BA_OFFLINE", "") == "1"  # tests: never touch the network
+    demo: bool = os.environ.get("BA_DEMO", "") == "1"         # public demo: simulated data, read-only
+    offline: bool = os.environ.get("BA_OFFLINE", "") == "1" or os.environ.get("BA_DEMO", "") == "1"   # never touch the network
+    # ASK and filing summaries: any OpenAI-compatible endpoint. Without a key they say so and everything else works.
+    llm_base: str = os.environ.get("BA_LLM_BASE_URL", "").rstrip("/")
+    llm_key: str = os.environ.get("BA_LLM_API_KEY", "")
+    llm_models: tuple = tuple(m.strip() for m in os.environ.get("BA_LLM_MODELS", "").split(",") if m.strip())
+    # ALRT: the topic name is the only credential ntfy has, so it stays in .env
+    ntfy_server: str = os.environ.get("BA_NTFY_SERVER", "https://ntfy.sh").rstrip("/")
+    ntfy_topic: str = os.environ.get("BA_NTFY_TOPIC", "")
+    # LIVE: JSON with {"live": [{"time", "value"}]} from another paper account, drawn beside the strategies
+    algo_url: str = os.environ.get("BA_ALGO_URL", "")
+    algo_name: str = os.environ.get("BA_ALGO_NAME", "My algo")
+
+    def __post_init__(self):
+        if self.demo:
+            self.lake_dir = self.data_dir / "demo-lake"
+            self.llm_base = self.llm_key = self.ntfy_topic = self.algo_url = ""      # a .env next to the code must not reach the public copy
+            self.llm_models = ()
 
 
 settings = Settings()

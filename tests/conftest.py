@@ -3,6 +3,8 @@ import tempfile
 
 # Must be set before bloomadj.config is imported: tests never touch the network or the user's data
 os.environ["BA_OFFLINE"] = "1"
+for k in ("BA_LLM_BASE_URL", "BA_LLM_API_KEY", "BA_LLM_MODELS", "BA_NTFY_TOPIC", "BA_ALGO_URL", "BA_DEMO"):
+    os.environ[k] = ""                  # a developer's .env must not leak into the tests
 os.environ["BA_DATA_DIR"] = tempfile.mkdtemp(prefix="bloomadj-test-")
 REAL_LAKE = os.environ.get("BA_LAKE_DIR", os.path.expanduser("~/market-lab/data/lake"))
 _lake = tempfile.mkdtemp(prefix="bloomadj-lake-")

@@ -7,7 +7,9 @@ Wants=network-online.target
 Type=simple
 User=@USER@
 WorkingDirectory=@ROOT@
-Environment=BA_PORT=8150
+# Loopback only. Caddy holds port 8150 and asks for the password (deploy/caddy.sh)
+Environment=BA_HOST=127.0.0.1
+Environment=BA_PORT=8151
 Environment=BA_LAKE_DIR=@LAKE@
 ExecStart=@ROOT@/.venv/bin/bloomadj
 Restart=always

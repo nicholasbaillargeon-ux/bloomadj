@@ -35,12 +35,29 @@ export async function api(path, opt = {}) {
   const o = { ...opt, headers: {} };
   if (opt.json) { o.method = opt.method || 'POST'; o.body = JSON.stringify(opt.json); o.headers['Content-Type'] = 'application/json'; delete o.json; }
   let r;
-  try { r = await fetch('/api/' + path, o); } catch (e) { if (e.name === 'AbortError') throw e; throw new Error('The terminal server is not answering. Check that the bloomadj service is running.'); }
+  try { r = await fetch('api/' + path, o); } catch (e) { if (e.name === 'AbortError') throw e; throw new Error('The terminal server is not answering. Check that the bloomadj service is running.'); }
   const j = await r.json().catch(() => ({ error: `The server answered ${r.status}` }));
   if (!r.ok) { const e = new Error(j.error || `The server answered ${r.status}`); e.feed = j.feed; throw e; }
   return j;
 }
 export const qs = o => new URLSearchParams(Object.entries(o).filter(([, v]) => v != null && v !== '')).toString();
+
+// ---- streaming quotes: anything drawn with a symbol can ask to be told when its quote changes
+const LIVE = new Map();                       // symbol -> Set of {el, fn, born}
+export const onTick = (sym, el, fn) => { if (!LIVE.has(sym)) LIVE.set(sym, new Set()); LIVE.get(sym).add({ el, fn, born: Date.now() }); return el; };
+const prune = () => { for (const [k, set] of LIVE) { for (const w of set) if (!w.el.isConnected && Date.now() - w.born > 5000) set.delete(w); if (!set.size) LIVE.delete(k); } };
+export const liveSymbols = () => { prune(); return [...LIVE.keys()]; };
+export const tick = quotes => { for (const [k, q] of Object.entries(quotes)) for (const w of LIVE.get(k) || []) if (w.el.isConnected) w.fn(q); };
+export const flash = (el, up) => { el.classList.remove('fu', 'fd'); void el.offsetWidth; el.classList.add(up ? 'fu' : 'fd'); };
+const TICKS = new Set(['last', 'chg', 'pct', 'high', 'low', 'volume', 'time']);
+
+// ---- CSV
+const cell = v => { if (v == null) return ''; if (typeof v === 'object') v = JSON.stringify(v); if (typeof v === 'string' && /^[=+\-@\t\r]/.test(v)) v = "'" + v; v = String(v); return /[",\n]/.test(v) ? '"' + v.replaceAll('"', '""') + '"' : v; };   // a leading = would run as a formula in Excel
+export const csvButton = (cols, rows) => h('button.csv', { type: 'button', title: 'Download this table as CSV', 'aria-label': 'Download this table as CSV', onclick: e => {
+  e.stopPropagation(); const use = cols.filter(c => c.t && c.k), name = (e.target.closest('.pane')?.dataset.cmd || 'table').replace(/[^\w.-]+/g, '_').slice(0, 60);
+  const text = [use.map(c => cell(c.t)), ...rows().map(r => use.map(c => cell(r[c.k] !== undefined || !c.f ? r[c.k] : (x => x instanceof Node ? x.textContent : x)(c.f(undefined, r)))))].map(r => r.join(',')).join('\r\n');
+  const a = h('a', { href: URL.createObjectURL(new Blob(['\ufeff' + text], { type: 'text/csv' })), download: `${name}_${new Date().toLocaleDateString('en-CA')}.csv` }); a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+} }, '⤓');
 
 // ---- tooltip
 const tip = document.getElementById('tip');
@@ -57,26 +74,27 @@ export const row = (k, v, c) => h('div', {}, h('span', {}, c && h('i', { style: 
 // ---- table. cols: {k, t(itle), f(ormat), n(umeric), c(lass fn), sort:false, tip}
 export function table(cols, rows, { key, prev, group, sort, cls = '', onrow } = {}) {
   let by = sort?.[0], desc = sort?.[1] ?? true;
-  const body = h('tbody');
+  const body = h('tbody'), streams = cols.some(c => c.flash); let shown = rows;
   const draw = () => {
     let r = rows;
     if (by) { const m = desc ? -1 : 1; r = [...rows].sort((a, b) => { const x = a[by], y = b[by]; return x == null || x === '' ? 1 : y == null || y === '' ? -1 : (x > y ? 1 : x < y ? -1 : 0) * m; }); }
-    let g; const out = [];
+    shown = r; let g; const out = [];
     for (const x of r) {
       if (group && !by && x[group] !== g) { g = x[group]; out.push(h('tr.grp', {}, h('td', { colSpan: cols.length }, g))); }
-      const tr = h('tr', onrow ? { onclick: e => onrow(x, e), style: { cursor: 'pointer' } } : {});
+      const cells = []; const tr = h('tr', onrow ? { onclick: e => onrow(x, e), style: { cursor: 'pointer' } } : {});
       for (const c of cols) {
         const v = x[c.k], td = h('td', { class: (c.n ? 'n ' : '') + (c.w || '') + ' ' + (c.c ? c.c(v, x) : '') });
         const out = c.f ? c.f(v, x) : v ?? '';
         td.append(out instanceof Node ? out : String(out));
         if (prev && key && c.flash) { const o = prev.get(x[key]); if (ok(o) && ok(v) && o !== v) td.classList.add(v > o ? 'fu' : 'fd'); }
-        tr.append(td);
+        tr.append(td); if (TICKS.has(c.k)) cells.push([c, td]);
       }
+      if (streams && x.symbol) onTick(x.symbol, tr, q => { const was = x.last; Object.assign(x, q); for (const [c, td] of cells) { const v = x[c.k], s = c.f ? c.f(v, x) : v ?? ''; if (!(s instanceof Node) && td.textContent !== String(s)) { td.textContent = s; if (c.c) { td.classList.remove('up', 'dn'); const k = c.c(v, x); if (k) td.classList.add(k); } if (c.flash && x.last !== was) flash(td, x.last > was); } } });
       out.push(tr);
     }
     body.replaceChildren(...out);
   };
-  const ths = cols.map(c => h('th', { class: c.n ? 'n' : '', title: c.tip, 'data-k': c.sort === false ? null : c.k, onclick: c.sort === false ? null : () => { if (by === c.k) desc = !desc; else { by = c.k; desc = !!c.n; } mark(); draw(); } }, c.t ?? ''));
+  const ths = cols.map(c => h('th', { class: c.n ? 'n' : '', title: c.tip, 'data-k': c.sort === false ? null : c.k, onclick: c.sort === false ? null : () => { if (by === c.k) desc = !desc; else { by = c.k; desc = !!c.n; } mark(); draw(); } }, c.t ?? '', c === cols[0] && rows.length ? csvButton(cols, () => shown) : null));
   const mark = () => ths.forEach((t, i) => { const on = cols[i].k === by && by; t.classList.toggle('sorted', !!on); on ? t.setAttribute('aria-sort', desc ? 'descending' : 'ascending') : t.removeAttribute('aria-sort'); });
   mark(); draw();
   return h('table', { class: cls }, h('thead', {}, h('tr', {}, ths)), body);

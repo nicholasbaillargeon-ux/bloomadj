@@ -1,6 +1,8 @@
 """Option and bond maths. Rates, yields and vols are decimals; time is in years."""
 from __future__ import annotations
 
+import math
+
 import numpy as np
 from scipy.interpolate import PchipInterpolator
 from scipy.optimize import brentq
@@ -136,3 +138,48 @@ def zero_curve(tenors, par_yields, max_years=30) -> list[dict]:
         out.append({"t": float(g), "zero": 200 * (d ** (-1 / (2 * g)) - 1), "fwd": 200 * (prev / d - 1)})
         prev = d
     return out
+
+
+def fed_path(avg: dict, meetings: list, effr: float, lo: float, hi: float) -> dict:
+    """Meeting-by-meeting policy odds from 30-day fed funds futures.
+
+    A contract settles on the month's average daily rate, so in a meeting month the rate after the
+    decision (effective the next day) is whatever makes the average come out right. When the next month
+    has no meeting its contract gives that rate directly, which is far less noisy for a late-month meeting.
+    avg: {(year, month): implied average rate, percent}.
+    """
+    import calendar
+    mtg = {(d.year, d.month): d for d in meetings}
+    pre, cum, dist, rows = effr, 0.0, {0: 1.0}, []
+    for ym in sorted(avg):
+        d = mtg.get(ym)
+        if d is None:
+            continue
+        nxt = (ym[0] + (ym[1] == 12), ym[1] % 12 + 1)
+        n = calendar.monthrange(*ym)[1]
+        after = n - d.day
+        if nxt in avg and nxt not in mtg:
+            post, how = avg[nxt], "next month's contract"
+        elif nxt in avg and (nn := (nxt[0] + (nxt[1] == 12), nxt[1] % 12 + 1)) in avg and nn not in mtg and after < 10:
+            # back-to-back meetings, this one late in its month: the month after next pins the far end
+            m2, d2 = calendar.monthrange(*nxt)[1], mtg[nxt].day
+            post, how = (m2 * avg[nxt] - (m2 - d2) * avg[nn]) / d2, "the next two contracts"
+        elif after >= 5:
+            post, how = (n * avg[ym] - d.day * pre) / after, "this month's average"
+        else:
+            break                           # too few days left in the month to solve for anything
+        move = (post - pre) / 0.25
+        k = math.floor(move)
+        p = {k: 1 - (move - k), k + 1: move - k}
+        new = {}
+        for a, pa in dist.items():
+            for b, pb in p.items():
+                if pa * pb > 1e-9:
+                    new[a + b] = new.get(a + b, 0) + pa * pb
+        dist = new
+        cum += post - pre
+        rows.append({"date": d.isoformat(), "implied": post, "move_bp": (post - pre) * 100, "cum_bp": cum * 100, "how": how,
+                     "hike": sum(v for x, v in p.items() if x > 0), "hold": p.get(0, 0.0), "cut": sum(v for x, v in p.items() if x < 0),
+                     "ranges": [{"lo": lo + 0.25 * x, "hi": hi + 0.25 * x, "p": v} for x, v in sorted(dist.items()) if v >= 0.005]})
+        pre = post
+    return {"effr": effr, "lo": lo, "hi": hi, "meetings": rows, "contracts": [{"month": f"{y}-{m:02d}", "rate": r} for (y, m), r in sorted(avg.items())]}
