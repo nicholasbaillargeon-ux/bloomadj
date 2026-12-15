@@ -1,0 +1,500 @@
+"""Live, free, keyless data. Each function returns {"data": ..., "meta": ...} from cache.cached."""
+from __future__ import annotations
+
+import html
+import io
+import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+
+import httpx
+import numpy as np
+import pandas as pd
+from defusedxml import ElementTree
+
+from . import derivs
+from .cache import cached
+from .config import BadInput
+from .lake import bar_time, load, source_of
+
+BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+_yahoo = threading.BoundedSemaphore(4)     # Yahoo answers bursts with 429
+
+BOARDS = {
+    "WEI": ("World equity indices", [
+        ("Americas", [("^GSPC", "S&P 500"), ("^DJI", "Dow Jones"), ("^IXIC", "Nasdaq Comp"), ("^NDX", "Nasdaq 100"),
+                      ("^RUT", "Russell 2000"), ("^VIX", "VIX"), ("^GSPTSE", "S&P/TSX"), ("^BVSP", "Ibovespa"), ("^MXX", "IPC Mexico")]),
+        ("EMEA", [("^STOXX50E", "Euro Stoxx 50"), ("^FTSE", "FTSE 100"), ("^GDAXI", "DAX"), ("^FCHI", "CAC 40"),
+                  ("^IBEX", "IBEX 35"), ("^SSMI", "SMI"), ("^AEX", "AEX"), ("^OMX", "OMX Stockholm 30")]),
+        ("Asia/Pacific", [("^N225", "Nikkei 225"), ("^HSI", "Hang Seng"), ("000001.SS", "Shanghai Comp"), ("^KS11", "KOSPI"),
+                          ("^TWII", "Taiwan TAIEX"), ("^BSESN", "Sensex"), ("^AXJO", "S&P/ASX 200"), ("^STI", "Straits Times")])]),
+    "FXC": ("Currencies", [
+        ("Majors", [("DX-Y.NYB", "Dollar index"), ("EURUSD=X", "EUR/USD"), ("GBPUSD=X", "GBP/USD"), ("USDJPY=X", "USD/JPY"),
+                    ("USDCHF=X", "USD/CHF"), ("USDCAD=X", "USD/CAD"), ("AUDUSD=X", "AUD/USD"), ("NZDUSD=X", "NZD/USD")]),
+        ("Crosses", [("EURGBP=X", "EUR/GBP"), ("EURJPY=X", "EUR/JPY"), ("GBPJPY=X", "GBP/JPY"), ("EURCHF=X", "EUR/CHF")]),
+        ("Emerging", [("USDCNY=X", "USD/CNY"), ("USDINR=X", "USD/INR"), ("USDMXN=X", "USD/MXN"), ("USDBRL=X", "USD/BRL"),
+                      ("USDKRW=X", "USD/KRW"), ("USDZAR=X", "USD/ZAR")])]),
+    "GLCO": ("Commodity futures", [
+        ("Energy", [("CL=F", "WTI crude"), ("BZ=F", "Brent crude"), ("NG=F", "Natural gas"), ("RB=F", "Gasoline"), ("HO=F", "Heating oil")]),
+        ("Metals", [("GC=F", "Gold"), ("SI=F", "Silver"), ("HG=F", "Copper"), ("PL=F", "Platinum"), ("PA=F", "Palladium")]),
+        ("Agriculture", [("ZC=F", "Corn"), ("ZW=F", "Wheat"), ("ZS=F", "Soybeans"), ("KC=F", "Coffee"), ("SB=F", "Sugar"),
+                         ("CC=F", "Cocoa"), ("CT=F", "Cotton"), ("LE=F", "Live cattle")])]),
+    "CRYP": ("Crypto", [("US dollar pairs", [(f"{c}-USD", n) for c, n in [
+        ("BTC", "Bitcoin"), ("ETH", "Ethereum"), ("SOL", "Solana"), ("XRP", "XRP"), ("BNB", "BNB"), ("ADA", "Cardano"),
+        ("DOGE", "Dogecoin"), ("AVAX", "Avalanche"), ("LINK", "Chainlink"), ("DOT", "Polkadot"), ("LTC", "Litecoin"), ("BCH", "Bitcoin Cash")]])]),
+    "FUT": ("Index and rate futures", [
+        ("Equity index", [("ES=F", "S&P 500 e-mini"), ("NQ=F", "Nasdaq 100 e-mini"), ("YM=F", "Dow e-mini"), ("RTY=F", "Russell 2000 e-mini")]),
+        ("Treasury", [("ZT=F", "2-year note"), ("ZF=F", "5-year note"), ("ZN=F", "10-year note"), ("ZB=F", "30-year bond")]),
+        ("Yields", [("^IRX", "13-week bill"), ("^FVX", "5-year yield"), ("^TNX", "10-year yield"), ("^TYX", "30-year yield")])]),
+}
+SECTOR_ETFS = [("XLK", "Technology"), ("XLF", "Financials"), ("XLV", "Health care"), ("XLY", "Cons. discretionary"),
+               ("XLC", "Communication"), ("XLI", "Industrials"), ("XLP", "Cons. staples"), ("XLE", "Energy"),
+               ("XLU", "Utilities"), ("XLRE", "Real estate"), ("XLB", "Materials")]
+NAMES = {s: n for _, groups in BOARDS.values() for _, rows in groups for s, n in rows} | dict(SECTOR_ETFS)
+
+
+def _get(url: str, timeout: float = 20, **kw) -> httpx.Response:
+    r = httpx.get(url, headers={"User-Agent": BROWSER_UA, "Accept": "*/*"}, timeout=timeout, follow_redirects=True, **kw)
+    r.raise_for_status()
+    return r
+
+
+# ---------------------------------------------------------------- quotes
+
+QUOTE_FIELDS = {
+    "regularMarketPrice": "last", "regularMarketChange": "chg", "regularMarketChangePercent": "pct",
+    "regularMarketPreviousClose": "prev", "regularMarketOpen": "open", "regularMarketDayHigh": "high",
+    "regularMarketDayLow": "low", "regularMarketVolume": "volume", "averageDailyVolume3Month": "adv",
+    "marketCap": "mcap", "trailingPE": "pe", "forwardPE": "fpe", "dividendYield": "dy",
+    "fiftyTwoWeekHigh": "hi52", "fiftyTwoWeekLow": "lo52", "bid": "bid", "ask": "ask", "currency": "ccy",
+    "fullExchangeName": "exchange", "marketState": "state", "quoteType": "type", "regularMarketTime": "time",
+    "exchangeDataDelayedBy": "delay", "postMarketPrice": "post", "postMarketChangePercent": "post_pct",
+    "preMarketPrice": "pre", "preMarketChangePercent": "pre_pct",
+}
+
+
+def _yahoo_quotes(symbols: list[str]) -> dict:
+    from yfinance.data import YfData
+    out = {}
+    for i in range(0, len(symbols), 100):
+        with _yahoo:
+            j = YfData().get_raw_json("https://query1.finance.yahoo.com/v7/finance/quote",
+                                      params={"symbols": ",".join(symbols[i:i + 100]), "formatted": "false"})
+        for q in j["quoteResponse"]["result"]:
+            if q.get("regularMarketPrice") is not None:
+                out[q["symbol"]] = {"symbol": q["symbol"],
+                                    "name": NAMES.get(q["symbol"]) or q.get("longName") or q.get("shortName") or q["symbol"],
+                                    **{v: q.get(k) for k, v in QUOTE_FIELDS.items()}}
+    if not out and len(symbols) > 1:
+        raise RuntimeError("no quotes returned")
+    return out
+
+
+def quotes(symbols: list[str]) -> dict:
+    syms = sorted(set(symbols))
+    try:
+        return cached("quotes:" + ",".join(syms), 15, "yahoo quotes", lambda: _yahoo_quotes(syms), persist=len(syms) > 1)
+    except BadInput:
+        raise
+    except Exception as ex:
+        out = {}
+        for s in syms:                      # last resort: closing prices we already hold
+            if source_of(s) != "lake":
+                continue
+            d = load(s)["raw_close"]
+            if len(d) > 1:
+                out[s] = {"symbol": s, "name": NAMES.get(s, s), "last": float(d.iloc[-1]), "prev": float(d.iloc[-2]),
+                          "chg": float(d.iloc[-1] - d.iloc[-2]), "pct": float(d.iloc[-1] / d.iloc[-2] - 1) * 100,
+                          "state": "EOD", "time": bar_time(d.index[-1])}
+        if not out:
+            raise
+        return {"data": out, "meta": {"source": "lake (last close)", "as_of": max(q["time"] for q in out.values()),
+                                      "stale": True, "error": str(ex)[:200]}}
+
+
+def board(bid: str) -> dict:
+    if bid not in BOARDS:
+        raise BadInput(f"no board called {bid[:10]}")
+    title, groups = BOARDS[bid]
+    q = quotes([s for _, rows in groups for s, _ in rows])
+    return {"data": {"title": title, "groups": [
+        {"name": g, "rows": [q["data"][s] for s, _ in rows if s in q["data"]]} for g, rows in groups]}, "meta": q["meta"]}
+
+
+# ---------------------------------------------------------------- charts
+
+INTERVALS = {"1D": ("1d", "5m"), "5D": ("5d", "15m"), "1M": ("1mo", "60m")}
+
+
+def intraday(sym: str, span: str) -> dict:
+    if span not in INTERVALS:
+        raise BadInput("intraday range must be 1D, 5D or 1M")
+
+    def go():
+        import yfinance as yf
+        period, iv = INTERVALS[span]
+        with _yahoo:
+            h = yf.Ticker(sym).history(period=period, interval=iv, auto_adjust=False)
+        if h.empty:
+            raise BadInput(f"no intraday prices for {sym}")
+        # The chart library draws UTC; shift to exchange-local so the axis reads in market time
+        local = h.index.tz_localize(None)
+        return [{"time": int(t.timestamp()), "open": o, "high": hi, "low": lo, "close": c, "volume": v}
+                for t, o, hi, lo, c, v in zip(local, h["Open"], h["High"], h["Low"], h["Close"], h["Volume"]) if c == c]
+    return cached(f"intra:{sym}:{span}", 60, "yahoo chart", go, persist=False)
+
+
+# ---------------------------------------------------------------- company
+
+PROFILE = ["longName", "shortName", "sector", "industry", "country", "city", "state", "website", "fullTimeEmployees",
+           "longBusinessSummary", "quoteType", "currency", "exchange", "fundFamily", "category", "totalAssets", "marketCap",
+           "enterpriseValue", "trailingPE", "forwardPE", "pegRatio", "trailingPegRatio", "priceToBook",
+           "priceToSalesTrailing12Months", "enterpriseToEbitda", "enterpriseToRevenue", "profitMargins", "operatingMargins",
+           "grossMargins", "returnOnEquity", "returnOnAssets", "revenueGrowth", "earningsGrowth", "totalRevenue", "ebitda",
+           "freeCashflow", "totalCash", "totalDebt", "debtToEquity", "currentRatio", "dividendRate", "dividendYield",
+           "payoutRatio", "beta", "sharesOutstanding", "floatShares", "sharesShort", "shortRatio", "shortPercentOfFloat",
+           "heldPercentInsiders", "heldPercentInstitutions", "trailingEps", "forwardEps", "netExpenseRatio", "yield",
+           "earningsTimestampStart", "exDividendDate"]
+
+
+def profile(sym: str) -> dict:
+    def go():
+        import yfinance as yf
+        with _yahoo:
+            i = yf.Ticker(sym).info
+        if not i or not (i.get("longName") or i.get("shortName")):
+            raise BadInput(f"Yahoo has no record of {sym}")
+        officers = [{"name": o.get("name"), "title": o.get("title"), "pay": o.get("totalPay")}
+                    for o in (i.get("companyOfficers") or [])[:6]]
+        return {k: i.get(k) for k in PROFILE} | {"officers": officers, "symbol": sym}
+    return cached(f"profile:{sym}", 6 * 3600, "yahoo fundamentals", go)
+
+
+STATEMENTS = {
+    "income": ("income_stmt", "quarterly_income_stmt", [
+        "Total Revenue|Operating Revenue", "Cost Of Revenue", "Gross Profit", "Research And Development", "Selling General And Administration",
+        "Operating Income", "EBITDA", "Interest Expense", "Pretax Income", "Tax Provision", "Net Income", "Diluted EPS",
+        "Diluted Average Shares"]),
+    "balance": ("balance_sheet", "quarterly_balance_sheet", [
+        "Cash Cash Equivalents And Short Term Investments", "Accounts Receivable", "Inventory", "Current Assets",
+        "Net PPE", "Goodwill", "Total Assets", "Current Liabilities", "Total Debt", "Net Debt",
+        "Total Liabilities Net Minority Interest", "Stockholders Equity", "Working Capital", "Ordinary Shares Number"]),
+    "cash": ("cashflow", "quarterly_cashflow", [
+        "Operating Cash Flow", "Capital Expenditure", "Free Cash Flow", "Depreciation And Amortization",
+        "Stock Based Compensation", "Change In Working Capital", "Investing Cash Flow", "Financing Cash Flow",
+        "Repurchase Of Capital Stock", "Cash Dividends Paid", "Issuance Of Debt", "Repayment Of Debt"]),
+}
+
+
+def financials(sym: str, quarterly: bool) -> dict:
+    def go():
+        import yfinance as yf
+        t, out = yf.Ticker(sym), {}
+        for key, (a, qn, rows) in STATEMENTS.items():
+            with _yahoo:
+                df = getattr(t, qn if quarterly else a)
+            if df is None or df.empty:
+                out[key] = {"periods": [], "rows": []}
+                continue
+            df = df[sorted(df.columns)]
+            df = df.loc[:, df.notna().mean() > 0.4]     # Yahoo pads with a near-empty oldest column
+            out[key] = {"periods": [c.strftime("%Y-%m-%d") for c in df.columns],
+                        "rows": [{"label": names[0], "values": df.loc[hit].tolist()} for names in (r.split("|") for r in rows)
+                                 if (hit := next((n for n in names if n in df.index), None))]}
+        if not any(v["rows"] for v in out.values()):
+            raise BadInput(f"no financial statements for {sym}; funds, indices and currencies do not file them")
+        return out
+    return cached(f"fin:{sym}:{quarterly}", 12 * 3600, "yahoo fundamentals", go)
+
+
+def analysts(sym: str) -> dict:
+    def go():
+        import yfinance as yf
+        t = yf.Ticker(sym)
+        with _yahoo:
+            tgt, rec, upg = t.analyst_price_targets, t.recommendations_summary, t.upgrades_downgrades
+            est, hist = t.earnings_estimate, t.earnings_history
+        if not tgt and (rec is None or len(rec) == 0):
+            raise BadInput(f"no analyst coverage for {sym}")
+        recs = lambda df, n: df.reset_index().head(n).to_dict("records") if df is not None and len(df) else []
+        return {"targets": tgt, "ratings": recs(rec, 4), "changes": recs(upg, 25), "estimates": recs(est, 4), "history": recs(hist, 8)}
+    return cached(f"anr:{sym}", 6 * 3600, "yahoo fundamentals", go)
+
+
+def holders(sym: str) -> dict:
+    def go():
+        import yfinance as yf
+        t = yf.Ticker(sym)
+        with _yahoo:
+            m, i = t.major_holders, t.institutional_holders
+        if i is None or not len(i):
+            raise BadInput(f"no institutional holders on record for {sym}")
+        return {"major": {str(k): v for k, v in m.iloc[:, -1].items()} if m is not None and len(m) else {},
+                "institutions": i.head(20).to_dict("records")}
+    return cached(f"hds:{sym}", 24 * 3600, "yahoo fundamentals", go)
+
+
+def filings(sym: str) -> dict:
+    def go():
+        import yfinance as yf
+        with _yahoo:
+            f = yf.Ticker(sym).sec_filings
+        if not f:
+            raise BadInput(f"no SEC filings for {sym}")
+        return [{"date": x.get("date"), "type": x.get("type"), "title": x.get("title"), "url": x.get("edgarUrl")} for x in f[:60]]
+    return cached(f"cf:{sym}", 6 * 3600, "yahoo filings", go)
+
+
+def search(q: str) -> dict:
+    def go():
+        import yfinance as yf
+        with _yahoo:
+            r = yf.Search(q, max_results=8, news_count=0).quotes
+        return [{"symbol": x["symbol"], "name": x.get("longname") or x.get("shortname") or "", "type": x.get("typeDisp", ""),
+                 "exchange": x.get("exchDisp", "")} for x in r if "symbol" in x]
+    return cached(f"search:{q.lower()}", 24 * 3600, "yahoo search", go, persist=False)
+
+
+# ---------------------------------------------------------------- options
+
+def option_chain(sym: str, expiry: str | None) -> dict:
+    def go():
+        import yfinance as yf
+        t = yf.Ticker(sym)
+        with _yahoo:
+            exps = list(t.options)
+        if not exps:
+            raise BadInput(f"no listed options for {sym}")
+        # Default to an expiry at least a week out: today's options have no usable implied vol
+        today = date.today()
+        exp = expiry or next((e for e in exps if (date.fromisoformat(e) - today).days >= 7), exps[-1])
+        if exp not in exps:
+            raise BadInput(f"{sym} has no {exp[:12]} expiry")
+        with _yahoo:
+            ch = t.option_chain(exp)
+        spot = float((ch.underlying or {}).get("regularMarketPrice") or load(sym)["raw_close"].iloc[-1])
+        q = min(float((ch.underlying or {}).get("trailingAnnualDividendYield") or 0.0), 0.2)
+        T = max(((datetime.fromisoformat(exp) + timedelta(hours=21)) - datetime.now(timezone.utc).replace(tzinfo=None))
+                .total_seconds() / (365 * 86400), 1 / (365 * 24))
+        r = short_rate(T)
+
+        def side(df, call):
+            rows = {}
+            for x in df.to_dict("records"):
+                bid, ask = x.get("bid") or 0, x.get("ask") or 0
+                mid = (bid + ask) / 2 if bid > 0 and ask >= bid else None
+                iv = derivs.implied_vol(mid, spot, x["strike"], T, r, q, call) if mid else None
+                g = derivs.bsm(spot, x["strike"], T, r, iv, q, call) if iv else {}
+                num = lambda v: 0 if v is None or v != v else int(v)
+                rows[x["strike"]] = {"bid": bid, "ask": ask, "mid": mid, "last": x.get("lastPrice"), "iv": iv,
+                                     "volume": num(x.get("volume")), "oi": num(x.get("openInterest")),
+                                     **{k: g.get(k) for k in ("delta", "gamma", "theta", "vega")}}
+            return rows
+        c, p = side(ch.calls, True), side(ch.puts, False)
+        strikes = sorted(set(c) | set(p))
+        pain = _max_pain(strikes, c, p)
+        atm = min(strikes, key=lambda k: abs(k - spot))
+        ivs = [v for v in (c.get(atm, {}).get("iv"), p.get(atm, {}).get("iv")) if v]
+        atm_iv = float(np.mean(ivs)) if ivs else None
+        oi = lambda d, k: sum(v[k] for v in d.values())
+        return {"symbol": sym, "expiry": exp, "expiries": exps, "spot": spot, "T": T, "rate": r, "div_yield": q,
+                "atm_iv": atm_iv, "expected_move": spot * atm_iv * np.sqrt(T) if atm_iv else None, "max_pain": pain,
+                "pc_oi": oi(p, "oi") / oi(c, "oi") if oi(c, "oi") else None,
+                "pc_volume": oi(p, "volume") / oi(c, "volume") if oi(c, "volume") else None,
+                "rows": [{"strike": k, "call": c.get(k), "put": p.get(k)} for k in strikes]}
+    return cached(f"omon:{sym}:{expiry}", 300, "yahoo options", go)
+
+
+def _max_pain(strikes, c, p):
+    if not strikes:
+        return None
+    owed = lambda s: sum(max(s - k, 0) * v["oi"] for k, v in c.items()) + sum(max(k - s, 0) * v["oi"] for k, v in p.items())
+    return min(strikes, key=owed) if any(v["oi"] for v in [*c.values(), *p.values()]) else None
+
+
+# ---------------------------------------------------------------- rates
+
+TENORS = {"1 Mo": 1 / 12, "1.5 Month": 0.125, "2 Mo": 1 / 6, "3 Mo": 0.25, "4 Mo": 1 / 3, "6 Mo": 0.5, "1 Yr": 1.0, "2 Yr": 2.0,
+          "3 Yr": 3.0, "5 Yr": 5.0, "7 Yr": 7.0, "10 Yr": 10.0, "20 Yr": 20.0, "30 Yr": 30.0}
+
+
+def parse_treasury(text: str) -> pd.DataFrame:
+    df = pd.read_csv(io.StringIO(text))
+    df["Date"] = pd.to_datetime(df["Date"], format="%m/%d/%Y")
+    df = df.set_index("Date").sort_index()
+    return df[[c for c in TENORS if c in df.columns]].apply(pd.to_numeric, errors="coerce")
+
+
+def treasury() -> dict:
+    def go():
+        url = ("https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/{y}/all"
+               "?type=daily_treasury_yield_curve&field_tdr_date_value={y}&page&_format=csv")
+        y = date.today().year
+        frames = []
+        for yr in (y - 1, y):
+            txt = _get(url.format(y=yr)).text
+            if txt.strip().startswith("Date") and txt.count("\n") > 1:   # early January: the new file is empty
+                frames.append(parse_treasury(txt))
+        df = pd.concat(frames).sort_index()
+        last = df.index[-1]
+
+        def curve(d):
+            row = df.loc[:d].iloc[-1].dropna()
+            return {"date": row.name.strftime("%Y-%m-%d"), "tenors": [TENORS[c] for c in row.index],
+                    "labels": [c.replace(" Month", "M").replace(" Mo", "M").replace(" Yr", "Y") for c in row.index], "yields": row.tolist()}
+        now = curve(last)
+        sp = pd.DataFrame({"2s10s": df["10 Yr"] - df["2 Yr"], "3m10y": df["10 Yr"] - df["3 Mo"], "5s30s": df["30 Yr"] - df["5 Yr"]}).dropna() * 100
+        return {"curves": [{"label": n, **curve(last - pd.Timedelta(days=k))} for n, k in
+                           [("Latest", 0), ("1 week ago", 7), ("1 month ago", 30), ("1 year ago", 365)]],
+                "fit": derivs.fit_curve(now["tenors"], now["yields"]), "zeros": derivs.zero_curve(now["tenors"], now["yields"]),
+                "spreads": {"dates": [d.strftime("%Y-%m-%d") for d in sp.index], **{c: sp[c].round(1).tolist() for c in sp}}}
+    return cached("treasury", 3 * 3600, "US Treasury", go)
+
+
+def short_rate(T: float) -> float:
+    """Continuously compounded Treasury rate for an option of T years."""
+    try:
+        c = treasury()["data"]["curves"][0]
+        y = float(np.interp(T, c["tenors"], c["yields"])) / 100
+    except Exception:
+        y = 0.04
+    return 2 * float(np.log(1 + y / 2))
+
+
+# ---------------------------------------------------------------- calendars
+
+def _nasdaq(path: str) -> list[dict]:
+    j = _get(f"https://api.nasdaq.com/api/{path}", timeout=25).json()
+    if (j.get("status") or {}).get("rCode", 200) != 200:
+        raise RuntimeError("Nasdaq refused the request")
+    return (j.get("data") or {}).get("rows") or []
+
+
+def _txt(v) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", " ", str(v or ""))).replace("\xa0", " ").strip()
+
+
+def _weekdays(n: int) -> list[date]:
+    d, out = date.today(), []
+    while len(out) < n:
+        if d.weekday() < 5:
+            out.append(d)
+        d += timedelta(days=1)
+    return out
+
+
+def _by_day(kind: str) -> list[tuple[date, list[dict]]]:
+    days = _weekdays(5)
+    with ThreadPoolExecutor(3) as ex:
+        return list(zip(days, ex.map(lambda d: _nasdaq(f"calendar/{kind}?date={d}"), days)))
+
+
+def econ_calendar() -> dict:
+    def go():
+        out = []
+        for d, rows in _by_day("economicevents"):
+            for r in rows:
+                # Nasdaq labels this column "gmt" but the values are New York time
+                out.append({"date": d.isoformat(), "time": _txt(r.get("gmt")), "country": _txt(r.get("country")), "event": _txt(r.get("eventName")),
+                            "actual": _txt(r.get("actual")), "consensus": _txt(r.get("consensus")), "previous": _txt(r.get("previous")),
+                            "about": _txt(r.get("description"))[:400]})
+        return out
+    return cached("eco", 1800, "nasdaq calendar", go)
+
+
+def earnings_calendar() -> dict:
+    def go():
+        out = []
+        for d, rows in _by_day("earnings"):
+            for r in rows:
+                cap = re.sub(r"[^\d]", "", r.get("marketCap") or "")
+                out.append({"date": d.isoformat(), "when": {"time-pre-market": "Before open", "time-after-hours": "After close"}.get(r.get("time"), "Not stated"),
+                            "symbol": _txt(r.get("symbol")).replace(".", "-"), "name": _txt(r.get("name")), "mcap": int(cap) if cap else None,
+                            "eps": _txt(r.get("epsForecast")), "last_eps": _txt(r.get("lastYearEPS")), "estimates": _txt(r.get("noOfEsts"))})
+        return sorted(out, key=lambda r: (r["date"], -(r["mcap"] or 0)))
+    return cached("ern", 3 * 3600, "nasdaq calendar", go)
+
+
+# ---------------------------------------------------------------- news
+
+NEWS = [("CNBC", "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114"),
+        ("CNBC Markets", "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=20910258"),
+        ("CNBC Economy", "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=20910258"),
+        ("MarketWatch", "https://feeds.content.dowjones.io/public/rss/mw_topstories"),
+        ("Seeking Alpha", "https://seekingalpha.com/market_currents.xml"),
+        ("Federal Reserve", "https://www.federalreserve.gov/feeds/press_all.xml"),
+        ("ECB", "https://www.ecb.europa.eu/rss/press.html"),
+        ("SEC", "https://www.sec.gov/news/pressreleases.rss")]
+NEWS = [n for i, n in enumerate(NEWS) if n[1] not in [m[1] for m in NEWS[:i]]]
+
+
+def parse_rss(source: str, text: str) -> list[dict]:
+    root = ElementTree.fromstring(text)
+    out = []
+    for it in root.iter("item"):
+        g = lambda t: (it.findtext(t) or "").strip()
+        link = g("link")
+        if not g("title") or not link.startswith(("http://", "https://")):
+            continue
+        try:
+            d = parsedate_to_datetime(g("pubDate"))
+            ts = (d if d.tzinfo else d.replace(tzinfo=timezone.utc)).timestamp()
+        except (ValueError, TypeError):
+            continue
+        out.append({"source": source, "title": _txt(g("title")), "url": link, "time": ts, "summary": _txt(g("description"))[:400]})
+    return out
+
+
+def news() -> dict:
+    def go():
+        items, failed = [], []
+        for name, url in NEWS:
+            try:
+                items += parse_rss(name, _get(url, timeout=10).text)
+            except Exception:
+                failed.append(name)
+        if not items:
+            raise RuntimeError("every news feed failed")
+        seen, out = set(), []
+        for i in sorted(items, key=lambda i: -i["time"]):
+            k = re.sub(r"\W+", "", i["title"].lower())[:70]
+            if k not in seen:
+                seen.add(k)
+                out.append(i)
+        return {"items": out[:150], "failed": failed}
+    return cached("news", 180, "news wires", go)
+
+
+def company_news(sym: str) -> dict:
+    def go():
+        import yfinance as yf
+        with _yahoo:
+            raw = yf.Ticker(sym).get_news(count=40)
+        out = []
+        for n in raw:
+            c = n.get("content") or {}
+            url = ((c.get("canonicalUrl") or {}).get("url")) or ((c.get("clickThroughUrl") or {}).get("url")) or ""
+            if c.get("title") and url.startswith("http") and c.get("pubDate"):
+                out.append({"source": (c.get("provider") or {}).get("displayName", ""), "title": _txt(c["title"]), "url": url,
+                            "time": pd.Timestamp(c["pubDate"]).timestamp(), "summary": _txt(c.get("summary"))[:400]})
+        return {"items": sorted(out, key=lambda i: -i["time"]), "failed": []}
+    return cached(f"cn:{sym}", 300, "yahoo news", go)
+
+
+# ---------------------------------------------------------------- movers
+
+def movers(kind: str) -> dict:
+    ids = {"gainers": "day_gainers", "losers": "day_losers", "active": "most_actives"}
+    if kind not in ids:
+        raise BadInput("movers must be gainers, losers or active")
+
+    def go():
+        import yfinance as yf
+        with _yahoo:
+            q = yf.screen(ids[kind], count=40)["quotes"]
+        return [{"symbol": x["symbol"], "name": x.get("shortName") or "", "last": x.get("regularMarketPrice"), "pct": x.get("regularMarketChangePercent"),
+                 "chg": x.get("regularMarketChange"), "volume": x.get("regularMarketVolume"), "adv": x.get("averageDailyVolume3Month"),
+                 "mcap": x.get("marketCap")} for x in q]
+    return cached(f"movers:{kind}", 60, "yahoo screener", go)

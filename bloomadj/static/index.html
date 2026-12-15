@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BLOOMADJ terminal</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23050607'/%3E%3Cpath d='M3 4l4 4-4 4M8 12h5' stroke='%23ffa62b' stroke-width='2' fill='none'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header>
+  <button id="brand" title="Open the function menu">BLOOMADJ</button>
+  <form id="cmd" role="search" autocomplete="off">
+    <span id="ctx" aria-hidden="true"></span>
+    <input id="line" aria-label="Command line" placeholder="Ticker, function, or both: AAPL GP" spellcheck="false" autocapitalize="characters" role="combobox" aria-expanded="false" aria-controls="sugg">
+    <button id="go" type="submit">GO</button>
+    <ul id="sugg" role="listbox" hidden></ul>
+  </form>
+  <nav id="menus" aria-label="Function groups"></nav>
+  <div id="layouts" role="group" aria-label="Pane layout">
+    <button data-n="1" title="One pane">1</button><button data-n="2" title="Two panes">2</button><button data-n="4" title="Four panes">4</button>
+  </div>
+</header>
+<div id="tape" aria-label="Key markets"></div>
+<main id="panes"></main>
+<footer><span id="led"></span><span id="hints"><kbd>/</kbd> command <kbd>Alt</kbd>+<kbd>1-4</kbd> pane <kbd>Alt</kbd>+<kbd>&larr;</kbd> back <kbd>Alt</kbd>+<kbd>Z</kbd> zoom <span class="opt">Shift-click opens in the next pane</span></span><span id="clocks"></span></footer>
+<div id="tip" hidden></div>
+<script src="/static/vendor/lightweight-charts.js"></script>
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>

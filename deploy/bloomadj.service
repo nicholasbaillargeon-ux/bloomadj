@@ -1,0 +1,25 @@
+[Unit]
+Description=bloomadj - Bloomberg-adjacent market terminal (FastAPI)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@ROOT@
+Environment=BA_PORT=8150
+Environment=BA_LAKE_DIR=@LAKE@
+ExecStart=@ROOT@/.venv/bin/bloomadj
+Restart=always
+RestartSec=3
+# The market screen rebuild is the only heavy job; keep the whole unit from starving its neighbours
+MemoryMax=1800M
+CPUWeight=60
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=@ROOT@/data @HOME@/.cache
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
