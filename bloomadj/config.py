@@ -30,6 +30,10 @@ class Settings:
     data_dir: Path = field(default_factory=lambda: Path(os.environ.get("BA_DATA_DIR", str(ROOT / "data"))))
     host: str = os.environ.get("BA_HOST", "127.0.0.1")
     port: int = int(os.environ.get("BA_PORT", "8150"))
+    # Where the market screen, backtest report, split repairs and (public copy) the signal ledger are read from
+    shared_dir: Path | None = field(default_factory=lambda: Path(os.environ["BA_SHARED_DIR"]) if os.environ.get("BA_SHARED_DIR") else None)
+    public: bool = os.environ.get("BA_PUBLIC", "") == "1"     # live data for strangers: a workspace per browser, usage limits (public.py)
+    model_per_day: int = int(os.environ.get("BA_MODEL_PER_DAY", "60"))      # public copy only: questions and summaries, all visitors together
     demo: bool = os.environ.get("BA_DEMO", "") == "1"         # public demo: simulated data, read-only
     offline: bool = os.environ.get("BA_OFFLINE", "") == "1" or os.environ.get("BA_DEMO", "") == "1"   # never touch the network
     # ASK and filing summaries: any OpenAI-compatible endpoint. Without a key they say so and everything else works.
@@ -44,6 +48,10 @@ class Settings:
     algo_name: str = os.environ.get("BA_ALGO_NAME", "My algo")
 
     def __post_init__(self):
+        if self.shared_dir is None:
+            self.shared_dir = self.data_dir
+        if self.public:
+            self.ntfy_topic = self.algo_url = ""      # the owner's phone and paper account
         if self.demo:
             self.lake_dir = self.data_dir / "demo-lake"
             self.llm_base = self.llm_key = self.ntfy_topic = self.algo_url = ""      # a .env next to the code must not reach the public copy

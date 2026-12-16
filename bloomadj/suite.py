@@ -134,7 +134,7 @@ def markdown(d: dict) -> str:
 
 
 def path():
-    return settings.data_dir / "suite.json"
+    return settings.shared_dir / "suite.json"
 
 
 def main() -> None:

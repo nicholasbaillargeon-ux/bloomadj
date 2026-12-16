@@ -1,7 +1,7 @@
 # bloomadj
 
 [![tests](https://github.com/nicholasbaillargeon-ux/bloomadj/actions/workflows/ci.yml/badge.svg)](https://github.com/nicholasbaillargeon-ux/bloomadj/actions/workflows/ci.yml)
-**[Try the demo](https://nick.baillargeon.dev/terminal/)** (simulated prices, read-only) ·
+**[Try the demo](https://nick.baillargeon.dev/terminal/)** (live data, no login) ·
 **[Why none of my 133 strategy configurations survive a Deflated Sharpe](docs/deflated-sharpe.md)**
 
 ![Typing commands into the terminal](docs/demo.gif)
@@ -29,6 +29,13 @@ the screener and heatmap need the lake.
 
 **The app has no login of its own.** It listens on loopback only, and `deploy/caddy.sh` puts the password in front. Do not set `BA_HOST=0.0.0.0`
 on a network you do not control.
+
+### A public copy
+
+`BA_PUBLIC=1` runs the same live terminal for strangers. Each browser gets its own watchlist, portfolio, alerts and layouts, deleted after
+30 days unused; phone push and the outside paper account are off. Requests are limited per address, and model questions also per day
+(`BA_MODEL_PER_DAY`, 60). `python -m bloomadj.publish FOLDER` writes the market screen, backtest report and forward-test ledger it reads from
+`BA_SHARED_DIR`, and nothing from your own workspace. `BA_DEMO=1` is the offline alternative: simulated prices and invented companies.
 
 ## Functions
 

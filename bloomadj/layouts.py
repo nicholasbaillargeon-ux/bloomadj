@@ -33,7 +33,7 @@ def save(name: str, count: int, cmds: list[str], links: list[str]) -> None:
     if count not in (1, 2, 4, 6) or len(cmds) != count:
         raise BadInput("a layout has 1, 2, 4 or 6 panes")
     body = {"count": count, "cmds": [x[:300] for x in cmds], "links": [x if x in ("A", "B", "C") else "" for x in (links + [""] * count)[:count]]}
-    with store.db() as c:
+    with store.db(write=True) as c:
         if c.execute("SELECT COUNT(*) FROM layouts").fetchone()[0] >= 50:
             raise BadInput("50 saved layouts is the limit")
         c.execute("DELETE FROM layouts WHERE name=? COLLATE NOCASE", (name,))
@@ -41,5 +41,5 @@ def save(name: str, count: int, cmds: list[str], links: list[str]) -> None:
 
 
 def remove(name: str) -> None:
-    with store.db() as c:
+    with store.db(write=True) as c:
         c.execute("DELETE FROM layouts WHERE name=? COLLATE NOCASE", (name,))

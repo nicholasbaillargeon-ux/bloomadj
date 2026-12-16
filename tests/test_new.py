@@ -282,6 +282,106 @@ def test_demo_is_read_only_and_never_calls_out(client, monkeypatch):
     assert client.post("/api/backtest", json={"strategy": "donchian", "start": "2023-01-01"}).status_code == 200 and len(store.trial_sharpes()) == n
 
 
+def test_rate_limit_is_not_reported_as_missing_data(monkeypatch):
+    from yfinance.data import YfData
+    monkeypatch.setattr(YfData(), "_crumb", "Too Many Requests\r\n")
+    assert "limiting" in str(feeds._nothing("no listed options for TSLA")) and not isinstance(feeds._nothing("x"), BadInput)
+    monkeypatch.setattr(YfData(), "_crumb", "abc")
+    assert isinstance(feeds._nothing("x"), BadInput)
+
+
+# ---------------------------------------------------------------- the public copy
+
+@pytest.fixture
+def public_copy(monkeypatch, tmp_path):
+    """The app as strangers see it, plus a factory for browsers."""
+    from fastapi.testclient import TestClient
+    from bloomadj import public
+    from bloomadj.app import app
+    monkeypatch.setattr(cache.settings, "public", True)
+    monkeypatch.setattr(cache.settings, "data_dir", tmp_path)
+    monkeypatch.setattr(public, "_hits", public.defaultdict(public.deque))
+
+    def browser(ip="1.1.1.1", cookie=True):
+        c = TestClient(app, headers={"cf-connecting-ip": ip})
+        if cookie:
+            assert "data-public" in c.get("/").text
+        return c
+    return browser
+
+
+def test_public_settings_drop_the_owners_accounts():
+    from bloomadj.config import Settings
+    s = Settings(public=True, llm_key="k", ntfy_topic="t", algo_url="u")
+    assert s.llm_key and not (s.ntfy_topic or s.algo_url)
+
+
+def test_public_visitors_have_their_own_workspace(public_copy, tmp_path, monkeypatch):
+    monkeypatch.setattr(feeds, "quotes", lambda s: {"data": {x: {"symbol": x, "last": 1.0, "name": x} for x in s}, "meta": {"stale": False}})
+    a, b, nobody = public_copy(), public_copy(), public_copy(cookie=False)
+    seen = lambda c: [r["symbol"] for r in c.get("/api/watch").json()["data"]]
+    assert seen(a) == store.DEFAULT_WATCH and not (tmp_path / "visitors").exists()          # looking leaves nothing behind
+    assert a.put("/api/watch/IWM").status_code == 200 and a.delete("/api/watch/TSLA").status_code == 200
+    assert "IWM" in seen(a) and "TSLA" not in seen(a) and seen(b) == store.DEFAULT_WATCH == seen(nobody)
+    assert b.delete("/api/watch/SPY").status_code == 200 and "SPY" not in seen(b) and len(seen(b)) == len(store.DEFAULT_WATCH) - 1
+    assert a.post("/api/portfolio", json={"symbol": "SPY", "qty": 3, "cost": 1}).status_code == 200
+    assert not a.get("/api/portfolio").json()["data"]["sample"] and b.get("/api/portfolio").json()["data"]["sample"]
+    assert a.post("/api/alerts", json={"kind": "price", "symbol": "SPY", "op": ">", "value": 1}).status_code == 200
+    assert len(a.get("/api/alerts").json()["data"]["alerts"]) == 1 and not b.get("/api/alerts").json()["data"]["alerts"]
+    assert a.put("/api/layouts/Mine", json={"count": 1, "cmds": ["HOME"]}).status_code == 200
+    assert a.get("/api/layouts").json()["data"][0]["mine"] and not b.get("/api/layouts").json()["data"][0]["mine"]
+    assert nobody.put("/api/watch/IWM").status_code == 400
+    nobody.cookies.set("ba_visitor", "../../terminal")                                     # a made-up id cannot name a file
+    assert nobody.put("/api/watch/IWM").status_code == 400
+    assert len(list((tmp_path / "visitors").iterdir())) == 2 and not (tmp_path / "terminal.sqlite3").exists()
+
+
+def test_public_limits(public_copy, monkeypatch):
+    from bloomadj import ask, llm, public
+    monkeypatch.setattr(llm, "ready", lambda: True)
+    monkeypatch.setattr(ask, "answer", lambda q, h: iter([{"answer": "ok"}]))
+    monkeypatch.setattr(cache.settings, "model_per_day", 12)
+    go = lambda c: c.post("/api/ask", json={"question": "hi there"}).status_code
+    a, b = public_copy("1.1.1.1"), public_copy("2.2.2.2")
+    assert [go(a) for _ in range(11)] == [200] * 10 + [429]
+    assert [go(b) for _ in range(3)] == [200, 200, 429]                                    # the shared daily ceiling
+    monkeypatch.setitem(public.LIMITS, "api", (3, 60))
+    c = public_copy("3.3.3.3")
+    assert [c.get("/api/strategies").status_code for _ in range(4)] == [200] * 3 + [429] and b.get("/api/strategies").status_code == 429
+
+
+def test_public_alerts_reach_only_their_visitor():
+    import asyncio
+    from bloomadj import public
+    from bloomadj.stream import Hub
+
+    async def go():
+        hub = Hub()
+        hub.loop, hub.wake = asyncio.get_running_loop(), asyncio.Event()
+        x, y = hub.join("x" * 8, ["SPY"], "a" * 32), hub.join("y" * 8, ["SPY"], "b" * 32)
+        t = public.visitor.set("a" * 32)
+        hub.announce({"alert": 1})
+        public.visitor.reset(t)
+        await asyncio.sleep(0.01)
+        assert x["q"].qsize() == 1 and y["q"].qsize() == 0 and hub.visitors() == {"a" * 32, "b" * 32}
+    asyncio.run(go())
+
+
+def test_publish_ships_no_private_rows(tmp_path, monkeypatch):
+    from bloomadj import live, publish
+    store.watch_add("XOM")
+    store.position_set("JPM", 12345, 6789)
+    assert "live.json" in publish.publish(tmp_path)
+    assert {f.name for f in tmp_path.iterdir()} <= {"live.json", "suite.json", "screen.parquet", "repairs.json"}
+    assert all(set(r) == {"id", "strategy", "bar", "at", "on_time", "config", "weights", "code", "prev", "hash"} for r in json.loads((tmp_path / "live.json").read_text()))
+    mine = live.rows()
+    monkeypatch.setattr(cache.settings, "public", True)
+    monkeypatch.setattr(cache.settings, "shared_dir", tmp_path)
+    assert live.rows() == mine
+    store_rows = (tmp_path / "live.json").read_text()
+    assert "12345" not in store_rows
+
+
 @pytest.mark.live
 def test_new_live_feeds(monkeypatch):
     monkeypatch.setattr(cache.settings, "offline", False)

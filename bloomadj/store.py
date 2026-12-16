@@ -8,6 +8,7 @@ import threading
 import time
 from contextlib import contextmanager
 
+from . import public
 from .config import settings
 
 _lock = threading.RLock()
@@ -15,10 +16,12 @@ DEFAULT_WATCH = ["SPY", "QQQ", "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", 
 
 
 @contextmanager
-def db():
+def db(write: bool = False):
+    """`write` matters only to the public copy, which gives a visitor a file the first time they save something."""
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     with _lock:
-        c = sqlite3.connect(settings.data_dir / "terminal.sqlite3", timeout=15)
+        path = public.database(write) or ":memory:" if settings.public else settings.data_dir / "terminal.sqlite3"
+        c = sqlite3.connect(path, timeout=15)
         c.row_factory = sqlite3.Row
         try:
             c.executescript("""
@@ -39,26 +42,31 @@ def db():
             c.close()
 
 
+def _seed(c) -> None:
+    if not c.execute("SELECT 1 FROM kv WHERE k='watch_seeded'").fetchone():
+        c.executemany("INSERT OR IGNORE INTO watch VALUES(?,?)", [(s, i) for i, s in enumerate(DEFAULT_WATCH)])
+        c.execute("INSERT INTO kv VALUES('watch_seeded','1')")
+
+
 def watchlist() -> list[str]:
     if settings.demo:
         from .demo import WATCH
         return WATCH
     with db() as c:
-        if not c.execute("SELECT 1 FROM kv WHERE k='watch_seeded'").fetchone():
-            c.executemany("INSERT OR IGNORE INTO watch VALUES(?,?)", [(s, i) for i, s in enumerate(DEFAULT_WATCH)])
-            c.execute("INSERT INTO kv VALUES('watch_seeded','1')")
+        _seed(c)
         return [r["symbol"] for r in c.execute("SELECT symbol FROM watch ORDER BY pos, symbol")]
 
 
 def watch_add(sym: str) -> None:
-    watchlist()
-    with db() as c:
+    with db(write=True) as c:
+        _seed(c)
         n = c.execute("SELECT COALESCE(MAX(pos),0)+1 FROM watch").fetchone()[0]
         c.execute("INSERT OR IGNORE INTO watch VALUES(?,?)", (sym, n))
 
 
 def watch_remove(sym: str) -> None:
-    with db() as c:
+    with db(write=True) as c:
+        _seed(c)
         c.execute("DELETE FROM watch WHERE symbol=?", (sym,))
 
 
@@ -70,7 +78,7 @@ def positions() -> list[dict]:
 
 
 def position_set(sym: str, qty: float, cost: float) -> None:
-    with db() as c:
+    with db(write=True) as c:
         if qty == 0:
             c.execute("DELETE FROM positions WHERE symbol=?", (sym,))
         else:
@@ -79,11 +87,11 @@ def position_set(sym: str, qty: float, cost: float) -> None:
 
 def record_trial(strategy: str, config: dict, sharpe_daily: float) -> None:
     """Re-running an identical configuration is not a new trial; changing any input is."""
-    if settings.demo:
+    if settings.demo or (settings.public and not public.visitor.get()):
         return                  # strangers share the demo; one visitor's tries are not another's
     blob = json.dumps({"s": strategy, **config}, sort_keys=True, default=str)
     h = hashlib.sha1(blob.encode()).hexdigest()
-    with db() as c:
+    with db(write=True) as c:
         c.execute("INSERT INTO trials(hash,at,strategy,config,sharpe_daily) VALUES(?,?,?,?,?) "
                   "ON CONFLICT(hash) DO UPDATE SET runs=runs+1, sharpe_daily=excluded.sharpe_daily", (h, time.time(), strategy, blob, sharpe_daily))
 

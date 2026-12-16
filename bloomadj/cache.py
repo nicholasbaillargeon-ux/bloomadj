@@ -140,8 +140,8 @@ def cached(key: str, ttl: float, source: str, fn: Callable[[], Any], persist: bo
 
 
 def prune(days: int = 10) -> None:
-    folder = settings.data_dir / "cache"
-    if folder.is_dir():
-        for f in folder.iterdir():
-            if time.time() - f.stat().st_mtime > days * 86400:
-                f.unlink(missing_ok=True)
+    for folder in (settings.data_dir / "cache", settings.data_dir / "ext"):
+        if folder.is_dir():
+            for f in folder.iterdir():
+                if time.time() - f.stat().st_mtime > days * 86400:
+                    f.unlink(missing_ok=True)

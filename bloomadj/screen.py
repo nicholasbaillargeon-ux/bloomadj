@@ -21,7 +21,7 @@ from .lake import adjust
 
 
 def path():
-    return settings.data_dir / "screen.parquet"
+    return settings.shared_dir / "screen.parquet"
 
 
 def metrics(df: pd.DataFrame) -> dict | None:

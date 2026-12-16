@@ -5,12 +5,13 @@ import asyncio
 import json
 import time
 
-from . import feeds, sessions
+from . import feeds, public, sessions
 from .cache import clean
-from .config import BadInput
+from .config import BadInput, settings
 
 FIELDS = ("last", "chg", "pct", "open", "high", "low", "volume", "time", "state", "post", "post_pct", "pre", "pre_pct", "bid", "ask")
 MAX_CLIENTS, MAX_SYMBOLS, KEEPALIVE = 60, 300, 15
+PER_ADDRESS, PUBLIC_SYMBOLS = 8, 1000          # public copy: streams from one address, symbols asked of Yahoo at once
 
 
 class Hub:
@@ -19,10 +20,12 @@ class Hub:
         self.loop: asyncio.AbstractEventLoop | None = None
         self.wake: asyncio.Event | None = None
 
-    def join(self, cid: str, symbols: list[str]) -> dict:
+    def join(self, cid: str, symbols: list[str], visitor: str | None = None, address: str = "") -> dict:
         if cid not in self.clients and len(self.clients) >= MAX_CLIENTS:
             raise BadInput("too many open terminals")
-        c = {"symbols": set(symbols[:MAX_SYMBOLS]), "sent": {}, "q": asyncio.Queue(maxsize=50)}
+        if settings.public and cid not in self.clients and sum(c["address"] == address for c in self.clients.values()) >= PER_ADDRESS:
+            raise public.TooMany("too many open terminals from your address")
+        c = {"symbols": set(symbols[:MAX_SYMBOLS]), "sent": {}, "q": asyncio.Queue(maxsize=50), "visitor": visitor, "address": address}
         self.clients[cid] = c
         self.wake.set()
         return c
@@ -41,10 +44,14 @@ class Hub:
         except asyncio.QueueFull:
             c["sent"] = {}                  # a stalled browser: drop it here and resend everything when it recovers
 
+    def visitors(self) -> set[str]:
+        return {c["visitor"] for c in list(self.clients.values()) if c["visitor"]}
+
     def announce(self, msg: dict) -> None:
-        """Callable from any thread."""
+        """Callable from any thread. On the public copy, only the visitor it belongs to sees it."""
+        to = public.visitor.get()
         if self.loop and not self.loop.is_closed():
-            self.loop.call_soon_threadsafe(lambda: [self._put(c, msg) for c in list(self.clients.values())])
+            self.loop.call_soon_threadsafe(lambda: [self._put(c, msg) for c in list(self.clients.values()) if c["visitor"] == to])
 
     def fan_out(self, r: dict) -> None:
         for c in list(self.clients.values()):
@@ -62,6 +69,8 @@ class Hub:
         while True:
             self.wake.clear()
             want = sorted(set().union(*[c["symbols"] for c in self.clients.values()])) if self.clients else []
+            if settings.public:
+                want = want[:PUBLIC_SYMBOLS]
             if want:
                 try:
                     self.fan_out(await asyncio.to_thread(feeds.tick, want))
@@ -75,8 +84,8 @@ class Hub:
             except asyncio.TimeoutError:
                 pass
 
-    async def feed(self, cid: str, symbols: list[str]):
-        c = self.join(cid, symbols)
+    async def feed(self, cid: str, symbols: list[str], visitor: str | None = None, address: str = ""):
+        c = self.join(cid, symbols, visitor, address)
         try:
             yield "retry: 4000\n\n"
             while True:

@@ -65,6 +65,15 @@ def _get(url: str, timeout: float = 20, **kw) -> httpx.Response:
     return r
 
 
+def _nothing(why: str) -> Exception:
+    """An empty answer means "no such thing" only if Yahoo is talking to us. When it refuses a session token, yfinance
+    returns empty results and keeps the refusal text as the token; say that instead."""
+    from yfinance.data import YfData
+    if "Too Many" in (YfData()._crumb or ""):
+        return RuntimeError("Yahoo is limiting requests from this server; try again in a few minutes")
+    return BadInput(why)
+
+
 # ---------------------------------------------------------------- quotes
 
 QUOTE_FIELDS = {
@@ -184,7 +193,7 @@ def profile(sym: str) -> dict:
         with _yahoo:
             i = yf.Ticker(sym).info
         if not i or not (i.get("longName") or i.get("shortName")):
-            raise BadInput(f"Yahoo has no record of {sym}")
+            raise _nothing(f"Yahoo has no record of {sym}")
         officers = [{"name": o.get("name"), "title": o.get("title"), "pay": o.get("totalPay")}
                     for o in (i.get("companyOfficers") or [])[:6]]
         return {k: i.get(k) for k in PROFILE} | {"officers": officers, "symbol": sym}
@@ -223,7 +232,7 @@ def financials(sym: str, quarterly: bool) -> dict:
                         "rows": [{"label": names[0], "values": df.loc[hit].tolist()} for names in (r.split("|") for r in rows)
                                  if (hit := next((n for n in names if n in df.index), None))]}
         if not any(v["rows"] for v in out.values()):
-            raise BadInput(f"no financial statements for {sym}; funds, indices and currencies do not file them")
+            raise _nothing(f"no financial statements for {sym}; funds, indices and currencies do not file them")
         return out
     return cached(f"fin:{sym}:{quarterly}", 12 * 3600, "yahoo fundamentals", go)
 
@@ -236,7 +245,7 @@ def analysts(sym: str) -> dict:
             tgt, rec, upg = t.analyst_price_targets, t.recommendations_summary, t.upgrades_downgrades
             est, hist = t.earnings_estimate, t.earnings_history
         if not tgt and (rec is None or len(rec) == 0):
-            raise BadInput(f"no analyst coverage for {sym}")
+            raise _nothing(f"no analyst coverage for {sym}")
         recs = lambda df, n: df.reset_index().head(n).to_dict("records") if df is not None and len(df) else []
         return {"targets": tgt, "ratings": recs(rec, 4), "changes": recs(upg, 25), "estimates": recs(est, 4), "history": recs(hist, 8)}
     return cached(f"anr:{sym}", 6 * 3600, "yahoo fundamentals", go)
@@ -249,7 +258,7 @@ def holders(sym: str) -> dict:
         with _yahoo:
             m, i = t.major_holders, t.institutional_holders
         if i is None or not len(i):
-            raise BadInput(f"no institutional holders on record for {sym}")
+            raise _nothing(f"no institutional holders on record for {sym}")
         return {"major": {str(k): v for k, v in m.iloc[:, -1].items()} if m is not None and len(m) else {},
                 "institutions": i.head(20).to_dict("records")}
     return cached(f"hds:{sym}", 24 * 3600, "yahoo fundamentals", go)
@@ -266,7 +275,7 @@ def filings(sym: str) -> dict:
         with _yahoo:
             f = yf.Ticker(sym).sec_filings
         if not f:
-            raise BadInput(f"no SEC filings for {sym}")
+            raise _nothing(f"no SEC filings for {sym}")
         return [{"date": x.get("date"), "type": x.get("type"), "title": x.get("title"), "url": x.get("edgarUrl"),
                  "id": _accession(x.get("edgarUrl")), "doc": (x.get("exhibits") or {}).get(x.get("type"))} for x in f[:80]]
     return cached(f"cf:{sym}", 6 * 3600, "yahoo filings", go)
@@ -291,7 +300,7 @@ def option_chain(sym: str, expiry: str | None) -> dict:
         with _yahoo:
             exps = list(t.options)
         if not exps:
-            raise BadInput(f"no listed options for {sym}")
+            raise _nothing(f"no listed options for {sym}")
         # Default to an expiry at least a week out: today's options have no usable implied vol
         today = date.today()
         exp = expiry or next((e for e in exps if (date.fromisoformat(e) - today).days >= 7), exps[-1])

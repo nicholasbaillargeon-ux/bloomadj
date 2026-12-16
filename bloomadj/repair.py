@@ -20,7 +20,7 @@ _mem: tuple[float, dict] = (0.0, {})
 
 
 def path():
-    return settings.data_dir / "repairs.json"
+    return settings.shared_dir / "repairs.json"
 
 
 def known() -> dict:

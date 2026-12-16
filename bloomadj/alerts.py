@@ -23,7 +23,7 @@ def listing() -> dict:
     with store.db() as c:
         a = [dict(r) | {"state": None} | {"armed": json.loads(r["state"] or "{}").get("armed")} for r in c.execute("SELECT * FROM alerts ORDER BY id DESC")]
         log = [dict(r) for r in c.execute("SELECT * FROM alert_log ORDER BY id DESC LIMIT 40")]
-    return {"alerts": a, "log": log, "push": {"on": bool(settings.ntfy_topic), "server": settings.ntfy_server, "topic": settings.ntfy_topic}}
+    return {"alerts": a, "log": log, "push": {"on": bool(settings.ntfy_topic), "server": settings.ntfy_server, "topic": settings.ntfy_topic}, "public": settings.public}
 
 
 def describe(a: dict) -> str:
@@ -36,9 +36,10 @@ def describe(a: dict) -> str:
 def add(kind: str, symbol: str | None, op: str, value: float | None, rules: str) -> dict:
     if kind not in KINDS:
         raise BadInput("alert must be price, move, rsi or screen")
+    most = 20 if settings.public else 100
     with store.db() as c:
-        if c.execute("SELECT COUNT(*) FROM alerts").fetchone()[0] >= 100:
-            raise BadInput("100 alerts is the limit; remove one first")
+        if c.execute("SELECT COUNT(*) FROM alerts").fetchone()[0] >= most:
+            raise BadInput(f"{most} alerts is the limit; remove one first")
     if kind == "screen":
         rules = ",".join(r.strip() for r in rules.split(",") if r.strip())
         if not rules:
@@ -55,19 +56,19 @@ def add(kind: str, symbol: str | None, op: str, value: float | None, rules: str)
         if kind in ("move", "price") and value <= 0:
             raise BadInput("the level must be above zero")
         op = "" if kind == "move" else op
-    with store.db() as c:
+    with store.db(write=True) as c:
         i = c.execute("INSERT INTO alerts(kind,symbol,op,value,rules,state,created) VALUES(?,?,?,?,?,?,?)", (kind, symbol, op, value, rules, "{}", time.time())).lastrowid
     return {"id": i}
 
 
 def remove(i: int) -> None:
-    with store.db() as c:
+    with store.db(write=True) as c:
         c.execute("DELETE FROM alerts WHERE id=?", (i,))
 
 
 def push(title: str, body: str) -> tuple[bool, str]:
     if not settings.ntfy_topic:
-        return False, "phone push is not set up"
+        return False, "on screen only" if settings.public else "phone push is not set up"
     if settings.offline:
         return False, "offline"
     try:
@@ -81,7 +82,7 @@ def push(title: str, body: str) -> tuple[bool, str]:
 def fire(alert_id: int | None, title: str, body: str) -> dict:
     ok, why = push(title, body)
     row = {"at": time.time(), "alert": alert_id, "title": title, "body": body, "pushed": int(ok), "note": why}
-    with store.db() as c:
+    with store.db(write=True) as c:
         c.execute("INSERT INTO alert_log(at,alert,title,body,pushed,note) VALUES(?,?,?,?,?,?)", tuple(row.values()))
         c.execute("DELETE FROM alert_log WHERE id <= (SELECT MAX(id) FROM alert_log) - 500")
         if alert_id:

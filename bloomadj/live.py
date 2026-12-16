@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 
 from . import sessions, stats, store
+from .config import settings
 from .engine import Costs, run
 from .lake import load, panel, risk_free
 from .strategies import REGISTRY
@@ -37,6 +38,11 @@ def _digest(r: dict) -> str:
 
 
 def rows() -> list[dict]:
+    if settings.public:                     # a read-only copy of the owner's ledger, not a second one
+        try:
+            return json.loads((settings.shared_dir / "live.json").read_text())
+        except (OSError, ValueError):
+            return []
     with store.db() as c:
         return [dict(r) for r in c.execute("SELECT * FROM live ORDER BY id")]
 

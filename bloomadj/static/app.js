@@ -2,7 +2,7 @@ import { h, f, dir, api, hideTip, onTick, tick, flash, liveSymbols } from './lib
 import { FN, GROUPS } from './screens.js';
 
 const $ = id => document.getElementById(id), line = $('line'), sugg = $('sugg');
-const KEY = 'bloomadj.v1', DEMO = 'demo' in document.documentElement.dataset, START = ['HOME', 'SPY GP', DEMO ? 'NVLO DES' : 'TOP', 'W', 'WEI', 'GC'];
+const PUBLIC = 'public' in document.documentElement.dataset, KEY = PUBLIC ? 'bloomadj.public' : 'bloomadj.v1', DEMO = 'demo' in document.documentElement.dataset, START = ['HOME', 'SPY GP', DEMO ? 'NVLO DES' : 'TOP', 'W', 'WEI', 'GC'];
 const saved = (() => { try { return JSON.parse(localStorage[KEY]); } catch { return null; } })() || {};
 let panes = [], active = 0, count = [1, 2, 4, 6].includes(saved.count) ? saved.count : 4;
 const SUFFIX = new Set(['US', 'EQUITY', 'INDEX', 'CURNCY', 'COMDTY', '<GO>']);
@@ -144,7 +144,7 @@ async function sync() {
 setInterval(sync, 1500); document.addEventListener('visibilitychange', sync);
 function toast(t, b) { const x = h('div', {}, h('b', {}, t), h('button', { 'aria-label': 'Dismiss', onclick: () => x.remove() }, '✕'), h('span', {}, b)); $('toasts').append(x); setTimeout(() => x.remove(), 20000); }
 let health = {};
-api('health').then(r => { health = r; if (r.demo) { $('demo').hidden = false; $('demo').replaceChildren(h('b', {}, 'Public demo. '), 'Prices are simulated and the companies are invented. Only the Treasury curve and the backtest report (BTR) are real. ', h('a', { href: 'https://github.com/nicholasbaillargeon-ux/bloomadj' }, 'Source'), ' · ', h('a', { href: '/' }, 'Back to the showcase')); } }).catch(() => 0);
+api('health').then(r => { health = r; if (r.public) { $('demo').hidden = false; $('demo').replaceChildren(h('b', {}, 'Public copy. '), 'Real market data, up to 15 minutes delayed. Your watchlist, portfolio, alerts and layouts belong to this browser and are deleted after 30 days unused. ', h('a', { href: 'https://github.com/nicholasbaillargeon-ux/bloomadj' }, 'Source'), ' · ', h('a', { href: '/' }, 'Back to the showcase')); } if (r.demo) { $('demo').hidden = false; $('demo').replaceChildren(h('b', {}, 'Public demo. '), 'Prices are simulated and the companies are invented. Only the Treasury curve and the backtest report (BTR) are real. ', h('a', { href: 'https://github.com/nicholasbaillargeon-ux/bloomadj' }, 'Source'), ' · ', h('a', { href: '/' }, 'Back to the showcase')); } }).catch(() => 0);
 const led = (c, t) => $('led').replaceChildren(h('i.dot', { class: c }), t);
 const clock = () => $('clocks').replaceChildren(...[['NY', 'America/New_York'], ['LON', 'Europe/London'], ['TKY', 'Asia/Tokyo']].map(([n, z]) => h('span', {}, n + ' ', h('b', {}, new Date().toLocaleTimeString('en-GB', { timeZone: z, hour: '2-digit', minute: '2-digit', second: n === 'NY' ? '2-digit' : undefined })))));
 setInterval(clock, 1000); clock();

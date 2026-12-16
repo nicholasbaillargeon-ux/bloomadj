@@ -7,7 +7,7 @@ from datetime import date
 from html.parser import HTMLParser
 from urllib.parse import urlparse
 
-from . import feeds, llm
+from . import feeds, llm, public
 from .cache import cached
 from .config import BadInput
 
@@ -149,6 +149,7 @@ def summary(sym: str, fid: str) -> dict:
             raise BadInput("could not find the management discussion in this filing")
         risk = "No earlier filing to compare with." if not x else json.dumps({"added": [t[:900] for t in x["added"][:15]], "removed": [t[:500] for t in x["removed"][:15]],
                                                                              "reworded": [{"new": r["new"][:600], "old": r["old"][:600]} for r in x["reworded"][:10]]})
+        public.model_call()
         m = llm.chat([{"role": "user", "content": PROMPT.format(form=f["type"], prev=d["previous"]["date"] if d["previous"] else "the previous filing", mdna=md, risk=risk)}])
         j = json.loads(re.search(r"\{.*\}", m["content"], re.S)[0])
         from .ask import audit

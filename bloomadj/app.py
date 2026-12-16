@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import secrets
 import subprocess
 import sys
 import threading
@@ -18,7 +19,7 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import alerts, ask, backtest, cache, demo, derivs, feeds, filings, indicators as ta, layouts, live, llm, risk, screen, sessions, stats, store, suite
+from . import alerts, ask, backtest, cache, demo, derivs, feeds, filings, indicators as ta, layouts, live, llm, public, risk, screen, sessions, stats, store, suite
 from .cache import FeedError, clean
 from .config import BadInput, norm_symbol, norm_symbols, settings
 from .lake import bar_time, load, source_of
@@ -67,11 +68,21 @@ def _keep_screen_fresh() -> None:
 def _watch_alerts() -> None:
     alerts.listeners.append(lambda row: hub.announce({"alert": row}))
     while True:
-        try:
-            alerts.check()
-        except Exception as ex:
-            print("alerts:", ex, file=sys.stderr)
+        # The public copy has no phone to push to, so it only checks for visitors who are there to see it
+        for v in hub.visitors() if settings.public else [None]:
+            public.visitor.set(v)
+            try:
+                alerts.check()
+            except Exception as ex:
+                print("alerts:", ex, file=sys.stderr)
         time.sleep(60)
+
+
+def _prune_daily() -> None:
+    while True:
+        time.sleep(86400)
+        cache.prune()
+        public.prune()
 
 
 @asynccontextmanager
@@ -79,8 +90,12 @@ async def lifespan(_: FastAPI):
     cache.prune()
     if settings.demo:
         await asyncio.to_thread(demo.build)
+    if settings.public:
+        public.prune()
+        threading.Thread(target=_prune_daily, daemon=True).start()
     if not settings.offline:
-        threading.Thread(target=_keep_screen_fresh, daemon=True).start()
+        if not settings.public:             # the public copy is sent the finished screen and ledger
+            threading.Thread(target=_keep_screen_fresh, daemon=True).start()
         threading.Thread(target=_watch_alerts, daemon=True).start()
     loop = asyncio.create_task(hub.run())
     yield
@@ -104,6 +119,16 @@ async def headers(req: Request, call_next):
         return J({"error": "cross-origin write refused"}, 403)
     if settings.demo and req.method not in ("GET", "HEAD", "OPTIONS") and req.url.path not in DEMO_POST and not req.url.path.startswith("/api/stream/"):
         return J({"error": "The public demo is read-only. Run your own copy to save things."}, 403)
+    if settings.public:
+        public.address.set(public.client_address(req.headers, req.client.host if req.client else ""))
+        public.visitor.set(public.valid(req.cookies.get(public.COOKIE)))
+        try:
+            if req.url.path.startswith("/api/"):
+                public.limit("api")
+                if req.method not in ("GET", "HEAD", "OPTIONS") and not req.url.path.startswith("/api/stream/"):
+                    public.limit("write")
+        except public.TooMany as ex:
+            return J({"error": str(ex)}, 429)
     r = await call_next(req)
     r.headers["X-Content-Type-Options"] = "nosniff"
     r.headers["Referrer-Policy"] = "no-referrer"
@@ -111,13 +136,18 @@ async def headers(req: Request, call_next):
         r.headers["Content-Security-Policy"] = ("default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
                                                 "object-src 'none'; base-uri 'none'; frame-ancestors 'self'")
     if not req.url.path.startswith("/static/fonts"):
-        r.headers["Cache-Control"] = "no-cache"
+        r.headers["Cache-Control"] = "private, no-cache" if settings.public else "no-cache"
     return r
 
 
 @app.exception_handler(BadInput)
 async def _bad(_, ex):
     return J({"error": str(ex)}, 400)
+
+
+@app.exception_handler(public.TooMany)
+async def _slow_down(_, ex):
+    return J({"error": str(ex)}, 429)
 
 
 @app.exception_handler(FeedError)
@@ -139,7 +169,13 @@ async def _crash(_, ex):
 # ---------------------------------------------------------------- shell
 
 @app.get("/")
-def index():
+def index(req: Request):
+    if settings.public:
+        r = Response((STATIC / "index.html").read_text().replace("<html", "<html data-public", 1), media_type="text/html")
+        # No path: the browser scopes it to wherever the terminal is mounted
+        r.set_cookie(public.COOKIE, public.visitor.get() or secrets.token_hex(16), max_age=400 * 86400, path=None, httponly=True, samesite="lax",
+                     secure="https" in req.headers.get("cf-visitor", ""))
+        return r
     if settings.demo:         # tells the page before it draws, so no pane opens on a function the demo lacks
         return Response((STATIC / "index.html").read_text().replace("<html", "<html data-demo", 1).replace("AAPL GP", "NVLO GP"), media_type="text/html")
     return FileResponse(STATIC / "index.html")
@@ -153,7 +189,7 @@ def health():
     except Exception:
         bar = None
     return J({"ok": bar is not None, "uptime": time.time() - STARTED, "lake_bar": bar, "screen_symbols": 0 if t is None else len(t),
-              "suite": suite.path().exists(), "demo": settings.demo, "llm": llm.ready(), "push": bool(settings.ntfy_topic), "feeds": list(cache.feed_log.values())})
+              "suite": suite.path().exists(), "demo": settings.demo, "public": settings.public, "llm": llm.ready(), "push": bool(settings.ntfy_topic), "feeds": list(cache.feed_log.values())})
 
 
 @app.get("/api/search")
@@ -397,6 +433,7 @@ _bt_slots = threading.BoundedSemaphore(2)    # four cores, and everything else h
 def run_backtest(b: BacktestIn):
     if settings.demo and b.strategy.startswith("ml_"):
         raise BadInput("the machine-learning strategies are too heavy for the public demo; see BTR for their results")
+    public.limit("backtest")
     if not _bt_slots.acquire(timeout=20):
         raise BadInput("two backtests are already running; try again in a moment")
     try:
@@ -567,6 +604,7 @@ def ask_question(a: AskIn):
     """Newline-delimited JSON: a line for each panel it opens, then the answer."""
     if not llm.ready():
         raise BadInput(llm.SETUP)
+    public.model_call()
 
     def lines():
         with _llm_slots:
@@ -647,7 +685,7 @@ class WatchIn(BaseModel):
 
 @app.get("/api/stream")
 async def stream(id: str = Query(pattern=_CID), symbols: str = Query(max_length=4000)):
-    return StreamingResponse(hub.feed(id, norm_symbols(symbols, 300)), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
+    return StreamingResponse(hub.feed(id, norm_symbols(symbols, 300), public.visitor.get(), public.address.get()), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
 
 
 @app.put("/api/stream/{cid}")
