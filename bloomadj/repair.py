@@ -98,10 +98,11 @@ def refresh(log=print) -> dict:
             y = None
         for s in part:
             try:
-                t = y[s].dropna(subset=["Adj Close"])
+                t = y[s].copy()
                 t.index = t.index.tz_localize(None).normalize() if t.index.tz is not None else t.index.normalize()
-                assert len(t)
-                fix = judge(found[s], t["Adj Close"], t["Stock Splits"][t["Stock Splits"] > 0])
+                px = t["Adj Close"].dropna()
+                assert len(px)
+                fix = judge(found[s], px, t["Stock Splits"][t["Stock Splits"] > 0])       # a split can sit on a day with no price
             except Exception:
                 fix = old.get(s, [])        # no answer this time: keep what was known
             if fix:
