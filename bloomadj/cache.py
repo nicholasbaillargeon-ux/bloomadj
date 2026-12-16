@@ -47,7 +47,7 @@ def clean(x: Any) -> Any:
 
 RETRY_AFTER = 30      # after a failure, serve last-good this long before bothering the feed again
 MAX_KEYS = 600
-SHAPE = "3"           # bump when any feed function changes what it returns, or old files outlive the code
+SHAPE = "4"           # bump when any feed function changes what it returns, or old files outlive the code
 
 _entries: "OrderedDict[str, dict]" = OrderedDict()
 _locks: dict[str, threading.Lock] = {}

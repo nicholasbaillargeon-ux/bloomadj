@@ -115,7 +115,7 @@ def _funda(sym: str) -> dict:
     pe, nm, gm = r.uniform(12, 38), r.uniform(0.08, 0.28), r.uniform(0.35, 0.72)
     ni = cap * 1e9 / pe
     rev = ni / nm
-    return {"longName": n, "sector": sec, "industry": ind, "quoteType": "EQUITY", "currency": "USD", "country": "Invented", "marketCap": cap * 1e9, "enterpriseValue": cap * 1.04e9, "trailingPE": pe,
+    return {"longName": n, "sector": sec, "industry": ind, "quoteType": "EQUITY", "currency": "USD", "financialCurrency": "USD", "country": "Invented", "marketCap": cap * 1e9, "enterpriseValue": cap * 1.04e9, "trailingPE": pe,
             "forwardPE": pe * r.uniform(0.78, 0.97), "enterpriseToEbitda": pe * r.uniform(0.55, 0.75), "priceToSalesTrailing12Months": cap * 1e9 / rev, "priceToBook": r.uniform(1.5, 12), "totalRevenue": rev,
             "revenueGrowth": r.uniform(-0.04, 0.3), "earningsGrowth": r.uniform(-0.1, 0.45), "grossMargins": gm, "operatingMargins": nm * 1.25, "profitMargins": nm, "returnOnEquity": r.uniform(0.08, 0.42),
             "freeCashflow": ni * r.uniform(0.7, 1.2), "totalCash": rev * 0.2, "totalDebt": rev * r.uniform(0.1, 0.6), "beta": r.uniform(0.7, 1.4), "dividendYield": r.uniform(0, 3), "netIncome": ni}

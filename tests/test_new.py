@@ -42,6 +42,14 @@ def test_fomc_parser_takes_the_decision_day():
     assert feeds.parse_fomc(t) == [date(2027, 1, 27), date(2027, 3, 17), date(2027, 5, 1)]
 
 
+def test_peers_blank_ratios_that_mix_currencies(monkeypatch):
+    base = {"enterpriseToEbitda": 10.0, "priceToBook": 2.0, "priceToSalesTrailing12Months": 3.0, "trailingPE": 20.0}
+    cur = {"AAA": ("USD", "USD"), "BBB": ("USD", "TWD"), "CCC": ("USD", None)}
+    monkeypatch.setattr(feeds, "profile", lambda s: {"data": {**base, "currency": cur[s][0], "financialCurrency": cur[s][1]}, "meta": {"as_of": 1}})
+    d = feeds.peers("AAA", ["BBB", "CCC"])["data"]
+    assert [r["ev_ebitda"] for r in d["rows"]] == [10.0, None, None] and d["mixed"] == ["BBB"] and d["rows"][1]["pe"] == 20.0
+
+
 # ---------------------------------------------------------------- ASK
 
 def test_audit_flags_invented_figures_only():

@@ -587,8 +587,9 @@ def peers(sym: str, chosen: list[str]) -> dict:
     for r in rows:
         x = got[r["symbol"]]["data"]
         # An ADR is priced in dollars but reports in its own currency, and Yahoo divides one by the other
-        r["mixed"] = bool(x.get("financialCurrency") and x.get("currency") and x["financialCurrency"] != x["currency"])
-        if r["mixed"]:
+        a, b = x.get("financialCurrency"), x.get("currency")
+        r["mixed"] = bool(a and b and a != b)
+        if not a or a != b:           # an unknown currency is not proof that the two match
             r.update(ev_ebitda=None, ps=None, pb=None)
     med = {}
     for k in F:
