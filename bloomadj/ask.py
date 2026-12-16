@@ -122,10 +122,12 @@ def t_screen(rules: str, sort: str = "mcap", descending: bool = True):
     return {"matches": d["total"], "as_of_close": str(d["as_of"])[:10], "rows": [{k: _num(v) for k, v in r.items() if k not in ("industry", "etf", "r6m", "from_low")} for r in d["rows"]]}, "EQS"
 
 
-def t_compare_returns(symbols: list[str], years: float = 1):
+def t_compare_returns(symbols: list[str], years: float = 1, start: str = ""):
     import pandas as pd
     s = norm_symbols(symbols, 6)
-    d = risk.compare(s, (pd.Timestamp.now() - pd.Timedelta(days=int(min(max(float(years), .1), 20) * 365.25))).strftime("%Y-%m-%d"))
+    if start and not re.fullmatch(r"(19|20)\d\d-\d\d-\d\d", start):
+        raise BadInput("start is a date, YYYY-MM-DD")
+    d = risk.compare(s, start or (pd.Timestamp.now() - pd.Timedelta(days=int(min(max(float(years), .1), 20) * 365.25))).strftime("%Y-%m-%d"))
     return {"from": d["dates"][0], "to": d["dates"][-1], "stats": {k: {a: _num(v[a]) for a in ("total_return", "cagr", "vol", "sharpe", "max_dd") if a in v} for k, v in d["stats"].items()}}, "COMP " + " ".join(s)
 
 
@@ -167,7 +169,7 @@ TOOLS = {
     "economic_calendar": (t_economic_calendar, "US economic releases over the next five business days.", {}, []),
     "screen": (t_screen, "Screen US stocks. Comma-separated rules such as mcap>10000000000,rsi<30. Fields: last r1d r5d r1m r3m r12m ytd vol rsi from_high vs50 vs200 dollar_vol rel_vol mcap. Returns are fractions.",
                {"rules": _S, "sort": _S, "descending": {"type": "boolean"}}, ["rules"]),
-    "compare_returns": (t_compare_returns, "Total return, volatility, Sharpe and drawdown for up to six symbols. Values are fractions.", {"symbols": _L, "years": {"type": "number"}}, ["symbols"]),
+    "compare_returns": (t_compare_returns, "Total return, volatility, Sharpe and drawdown for up to six symbols. Values are fractions. For year to date, set start to the last trading day of the previous year.", {"symbols": _L, "years": {"type": "number"}, "start": _S}, ["symbols"]),
     "calculate": (t_calculate, "Arithmetic on numbers you already have. + - * / and brackets.", {"expression": _S}, ["expression"]),
 }
 SPEC = [{"type": "function", "function": {"name": n, "description": d, "parameters": {"type": "object", "properties": p, "required": r}}} for n, (_, d, p, r) in TOOLS.items()]
@@ -187,10 +189,10 @@ def call(name: str, raw: str) -> tuple[object, str]:
 
 # ---------------------------------------------------------------- checking the answer
 
-_NUM = re.compile(r"(?<![\w.])[-+−]?\$?\d[\d,]*(?:\.\d+)?\s?(?:%|bps?\b|[KMBT]\b|thousand\b|million\b|billion\b|trillion\b|x\b)?", re.I)
+_NUM = re.compile(r"(?<![\w.])[-+−]?\$?\d(?:[\d,]*\d)?(?:\.\d+)?\s?(?:%|bps?\b|[KMBT]\b|thousand\b|million\b|billion\b|trillion\b|x\b)?", re.I)
 _MULT = {"k": 1e3, "thousand": 1e3, "m": 1e6, "million": 1e6, "b": 1e9, "billion": 1e9, "t": 1e12, "trillion": 1e12}
 _DATES = re.compile(r"\b(?:19|20)\d\d-\d\d-\d\d\b|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.? \d{1,2}(?:, (?:19|20)\d\d)?\b|\b\d{1,2}:\d\d\b|\bQ[1-4]\b|\b(?:19|20)\d\d\b(?!\s?[%xKMBT])", re.I)
-_WINDOWS = re.compile(r"\b\d+[- ](?:day|week|month|year|quarter|minute|hour|session)s?\b|\bS&P 500\b|\bNasdaq[- ]100\b|\bRussell 2000\b|\b10-[KQ]\b|\b\d+Y\b|\bRSI 14\b", re.I)
+_WINDOWS = re.compile(r"\b\d+[- ](?:day|week|month|year|quarter|minute|hour|session)s?\b|\bS&P 500\b|\bNasdaq[- ]100\b|\bRussell 2000\b|\b10-[KQ]\b|\b\d+Y\b|\bRSI 14\b|\b\d+s\d+s\b", re.I)
 
 
 def _values(x, out: list) -> list:
@@ -199,8 +201,11 @@ def _values(x, out: list) -> list:
     if isinstance(x, (int, float)):
         out.append(abs(float(x)))
     elif isinstance(x, str):
-        for m in re.findall(r"\d[\d,]*(?:\.\d+)?", x):
-            out.append(float(m.replace(",", "")))
+        for m, unit in re.findall(r"(\d(?:[\d,]*\d)?(?:\.\d+)?)(?:\s?(thousand|million|billion|trillion|[KMBT])\b)?", x, re.I):
+            v = float(m.replace(",", ""))
+            out.append(v)
+            if unit:
+                out.append(v * _MULT[unit.lower()])
     elif isinstance(x, dict):
         for v in x.values():
             _values(v, out)
@@ -210,8 +215,11 @@ def _values(x, out: list) -> list:
     return out
 
 
-def audit(text: str, results: dict[int, object]) -> dict:
-    """Look each figure up in the results its sentence cites, allowing for rounding and for percent or fraction."""
+def audit(text: str, results: dict[int, object], tables_in_units: bool = False) -> dict:
+    """Look each figure up in the results its sentence cites, allowing for rounding and for percent or fraction.
+
+    Filings print tables "in millions", so there a bare 478,834 also supports "$478,834 million" (tables_in_units).
+    """
     bad, n = [], 0
     vals = {k: _values(v, []) for k, v in results.items()}
     for line in text.split("\n"):
@@ -228,7 +236,7 @@ def audit(text: str, results: dict[int, object]) -> dict:
                 k = _MULT.get(unit, 1.0)
                 tol = 0.5 * 10 ** -dp * 1.02
                 n += 1
-                near = lambda v: abs(v / k - x) <= tol or (unit == "%" and abs(v * 100 - x) <= tol) or (unit.startswith("bp") and abs(v * 100 - x) <= tol)
+                near = lambda v: abs(v / k - x) <= tol or (tables_in_units and k > 1 and any(abs(v / j - x) <= tol for j in (1, 1e3))) or (unit == "%" and abs(v * 100 - x) <= tol) or (unit.startswith("bp") and abs(v * 100 - x) <= tol)
                 if not any(near(v) for v in pool):
                     bad.append(raw)
     return {"figures": n, "unchecked": list(dict.fromkeys(bad)), "bad_cites": sorted({int(c) for c in re.findall(r"\[(\d+)\]", text)} - set(results))}
@@ -243,7 +251,7 @@ def answer(question: str, history: list[dict]) -> Iterator[dict]:
     for h in history[-3:]:
         msgs += [{"role": "user", "content": h["q"]}, {"role": "assistant", "content": re.sub(r"\s*\[\d+\]", "", h["a"])}]      # old citation numbers would collide
     msgs.append({"role": "user", "content": question})
-    results, sources, used = {}, [], 0
+    results, asked, sources, used = {}, {}, [], 0
     for turn in range(ROUNDS + 1):
         last = turn == ROUNDS or used >= CALLS
         if last:
@@ -253,7 +261,7 @@ def answer(question: str, history: list[dict]) -> Iterator[dict]:
         if not calls:
             text = re.sub(r"\*\*|^#+ ", "", m.get("content") or "", flags=re.M).strip()
             cited = {int(c) for c in re.findall(r"\[(\d+)\]", text)}
-            yield {"answer": text, "sources": [s for s in sources if s["n"] in cited], "looked_at": len(sources), "model": m["model"], "audit": audit(text, results)}
+            yield {"answer": text, "sources": [s for s in sources if s["n"] in cited], "looked_at": len(sources), "model": m["model"], "audit": audit(text, {k: [v, asked[k]] for k, v in results.items()})}
             return
         msgs.append({"role": "assistant", "content": m.get("content") or None, "tool_calls": [{"id": c["id"], "type": "function", "function": {"name": c["function"]["name"], "arguments": c["function"].get("arguments") or "{}"}} for c in calls]})
         do = calls[:max(CALLS - used, 0)]
@@ -276,6 +284,7 @@ def answer(question: str, history: list[dict]) -> Iterator[dict]:
             else:
                 n = len(results) + 1
                 results[n] = clean(r[0])
+                asked[n] = c["function"].get("arguments") or ""        # "RSI below 30" is checked against the rule that was run
                 sources.append({"n": n, "tool": c["function"]["name"], "cmd": r[1], "detail": results[n].get("expression", "") + " = " + f"{results[n]['result']:g}" if c["function"]["name"] == "calculate" else ""})
                 body = json.dumps(results[n], separators=(",", ":"))
                 content = json.dumps({"cite_as": f"[{n}]"})[:-1] + ',"data":' + (body if len(body) < 24000 else json.dumps(body[:24000] + " ...cut")) + "}"

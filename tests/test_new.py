@@ -61,6 +61,35 @@ def test_audit_flags_invented_figures_only():
     assert ask.audit("On Dec 15, 2026 the S&P 500 and the 10-year moved after the 50-day average broke.", src)["figures"] == 0
 
 
+def test_audit_false_alarms():
+    q = {1: [{"hits": 61}, '{"rules": "mcap>10000000000,rsi<30"}'], 2: [{"title": "Orders top $300 billion"}, ""]}
+    assert not ask.audit("With RSI below 30, 61 stocks qualified above $10B [1].", q)["unchecked"]
+    assert not ask.audit("Orders passed $300 billion [2]. The 2s10s spread is the subject [2].", q)["unchecked"]
+    md = {1: "Revenue was $115.8 billion. Total net sales 478,834 and cash 136,912 (in millions)."}
+    text = "Revenue $115.8 billion [1], sales $478,834 million [1], cash $136.9 billion [1], but margin $99.1 billion [1]."
+    assert ask.audit(text, md, True)["unchecked"] == ["$99.1 billion"]
+    assert ask.audit("Revenue was $115.8 million [1].", {1: {"rev": 115.8}})["unchecked"]      # outside filings the unit has to be right
+
+
+def test_half_applied_split_is_rescaled_only_where_yahoo_disagrees():
+    import pandas as pd
+    from bloomadj import lake, repair
+    ix = pd.bdate_range("2026-09-01", periods=30)
+    px = pd.Series([80.0] * 15 + [10.0] * 10 + [5.0] * 5, ix)                # an 8-for-1 seam, then a real 50% crash
+    raw = pd.DataFrame({**{c: px for c in ("open", "high", "low", "close", "adj_close")}, "volume": [1e6] * 15 + [8e6] * 15})
+    yahoo = pd.Series([10.0] * 25 + [5.0] * 5, ix)
+    j = repair.jumps(raw)
+    fix = repair.judge(j, yahoo)
+    assert len(j) == 2 and [f[0] for f in fix] == [f"{ix[15]:%Y-%m-%d}"]
+    d = lake.adjust(raw, fix)
+    assert d["close"].tolist() == pytest.approx(yahoo.tolist()) and d["volume"].iloc[0] == pytest.approx(8e6)
+    good = raw.assign(**{c: yahoo for c in ("open", "high", "low", "close", "adj_close")})
+    assert lake.adjust(good, fix)["close"].tolist() == yahoo.tolist()         # the lake was refreshed since: nothing to undo
+    assert repair.judge(j, yahoo.iloc[:0]) == []
+    lag = repair.judge(j, px, pd.Series([8.0], [ix[14]]))                    # Yahoo lists the split but has not restated its prices
+    assert [f[0] for f in lag] == [f"{ix[15]:%Y-%m-%d}"] and lag[0][2] == pytest.approx(1 / 8)
+
+
 def test_calculate_is_arithmetic_and_nothing_else():
     assert ask.t_calculate("(46.2 - 31.5) * 2")[0]["result"] == pytest.approx(29.4)
     for x in ("__import__('os')", "2**99999", "1/0", "a+1", "(" * 400):

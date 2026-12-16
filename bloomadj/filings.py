@@ -153,6 +153,7 @@ def summary(sym: str, fid: str) -> dict:
         j = json.loads(re.search(r"\{.*\}", m["content"], re.S)[0])
         from .ask import audit
         lines = [str(t)[:600] for t in j["summary"]][:5]
-        return {"summary": lines, "risk_changes": [str(t)[:600] for t in j.get("risk_changes") or []][:5], "model": m["model"],
-                "unchecked": audit("\n".join(t + " [1]" for t in lines), {1: md})["unchecked"]}
-    return cached(f"cfsum:{sym}:{fid}", 60 * 86400, "language model", go)
+        notes = [str(t)[:600] for t in j.get("risk_changes") or []][:5]
+        return {"summary": lines, "risk_changes": notes, "model": m["model"],
+                "unchecked": audit("\n".join([t + " [1]" for t in lines] + [t + " [2]" for t in notes]), {1: md, 2: risk}, True)["unchecked"]}
+    return cached(f"cfsum2:{sym}:{fid}", 60 * 86400, "language model", go)

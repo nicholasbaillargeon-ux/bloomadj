@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import os
+import sys
 import re
 import time
 
@@ -14,6 +15,7 @@ import numpy as np
 import pandas as pd
 
 from . import indicators as ta
+from . import repair
 from .config import settings
 from .lake import adjust
 
@@ -71,10 +73,10 @@ def names() -> pd.DataFrame:
 
 
 def build() -> pd.DataFrame:
-    rows = {}
+    rows, fixes = {}, repair.known()
     for d in sorted(settings.lake_dir.glob("symbol=*")):
         try:
-            m = metrics(adjust(pd.read_parquet(d)))
+            m = metrics(adjust(pd.read_parquet(d), fixes.get(d.name.split("=", 1)[1])))
         except Exception:
             continue
         if m:
@@ -93,6 +95,11 @@ def build() -> pd.DataFrame:
 def main() -> None:
     os.nice(10)
     t = time.time()
+    if not settings.offline:
+        try:
+            repair.refresh()
+        except Exception as ex:
+            print("repair:", ex, file=sys.stderr)
     df = build()
     tmp = path().with_suffix(".tmp")
     path().parent.mkdir(parents=True, exist_ok=True)

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from . import repair
 from .config import BadInput, norm_symbol, settings
 
 COLS = ["open", "high", "low", "close", "raw_close", "volume"]
@@ -19,11 +20,17 @@ _EXT_TTL = 6 * 3600
 _ext_lock = threading.Lock()
 
 
-def adjust(df: pd.DataFrame) -> pd.DataFrame:
+def normal(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     idx = pd.to_datetime(df.index)
     df.index = (idx.tz_localize(None) if idx.tz is not None else idx).normalize()
-    df = df[~df.index.duplicated(keep="last")].sort_index()
+    return df[~df.index.duplicated(keep="last")].sort_index()
+
+
+def adjust(df: pd.DataFrame, fixes: list | None = None) -> pd.DataFrame:
+    df = normal(df)
+    if fixes:
+        df = repair.apply(df, fixes)
     f = (df["adj_close"] / df["close"]).replace([np.inf, -np.inf], np.nan).ffill()
     out = pd.DataFrame({
         "open": df["open"] * f, "high": df["high"] * f, "low": df["low"] * f,
@@ -69,7 +76,7 @@ def _from_yahoo(sym: str) -> pd.DataFrame:
 def load(sym: str) -> pd.DataFrame:
     sym = norm_symbol(sym)
     if in_lake(sym):
-        df = adjust(pd.read_parquet(settings.lake_dir / f"symbol={sym}"))
+        df = adjust(pd.read_parquet(settings.lake_dir / f"symbol={sym}"), repair.known().get(sym))
         if len(df):
             return df
     return _from_yahoo(sym)
