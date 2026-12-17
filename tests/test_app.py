@@ -1,4 +1,5 @@
 import json
+import threading
 import time
 
 import pytest
@@ -114,6 +115,40 @@ def test_cache_serves_last_good_then_recovers(monkeypatch):
     assert not cache.cached("t", 0, "x", fn)["meta"]["stale"]
     with pytest.raises(FeedError):
         cache.cached("never", 0, "x", lambda: 1 / 0)
+
+
+def test_background_refresh_never_makes_the_reader_wait(monkeypatch):
+    monkeypatch.setattr(cache.settings, "offline", False)
+    gate, calls = threading.Event(), []
+
+    def slow():
+        calls.append(1)
+        assert gate.wait(5)
+        return "new"
+
+    def settle():
+        end = time.time() + 5
+        while "bg" in cache._refreshing and time.time() < end:
+            time.sleep(0.01)
+        assert "bg" not in cache._refreshing
+
+    assert cache.cached("bg", 0, "x", lambda: "old", background=True)["data"] == "old"   # nothing saved yet: fetched inline
+    t0 = time.time()
+    for _ in range(3):                             # the feed is hung, and is asked only once
+        r = cache.cached("bg", 0, "x", slow, background=True)
+        assert r["data"] == "old" and r["meta"]["stale"]
+    assert time.time() - t0 < 1
+    gate.set()
+    settle()
+    assert len(calls) == 1
+    r = cache.cached("bg", 60, "x", slow, background=True)
+    assert r["data"] == "new" and not r["meta"]["stale"]
+
+    cache.cached("bg", 0, "x", lambda: 1 / 0, background=True)                           # a failure keeps the last good answer
+    settle()
+    r = cache.cached("bg", 0, "x", slow, background=True)
+    assert r["data"] == "new" and "ZeroDivisionError" in r["meta"]["error"]
+    assert len(calls) == 1 and "bg" not in cache._refreshing                             # and backs off
 
 
 def test_rss_parser_drops_bad_links_and_refuses_entities():

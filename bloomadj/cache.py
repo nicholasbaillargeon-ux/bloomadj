@@ -78,7 +78,44 @@ def _wrap(e: dict, stale: bool) -> dict:
                                         "error": e.get("error") if stale else None}}
 
 
-def cached(key: str, ttl: float, source: str, fn: Callable[[], Any], persist: bool = True) -> dict:
+_refreshing: set[str] = set()
+
+
+def _saved(key: str) -> dict | None:
+    """The last good answer, from memory or disk, without waiting for a fetch in progress."""
+    e = _entries.get(key)
+    if e is None:
+        try:
+            e = json.loads(_path(key).read_text())
+        except (ValueError, OSError):
+            return None
+    return e if "data" in e else None
+
+
+def _refresh(key: str, *args) -> None:
+    try:
+        cached(key, *args)
+    except Exception:             # already recorded in feed_log and on the entry
+        pass
+    finally:
+        with _guard:
+            _refreshing.discard(key)
+
+
+def cached(key: str, ttl: float, source: str, fn: Callable[[], Any], persist: bool = True, background: bool = False) -> dict:
+    """With `background`, an expired answer is returned at once, marked stale, while a thread
+    fetches the next one. For slow feeds where an old answer beats a long wait."""
+    if background and not settings.demo and (e := _saved(key)):
+        now = time.time()
+        if now - e["at"] < ttl:
+            return _wrap(e, False)
+        with _guard:
+            start = key not in _refreshing and now - e.get("failed_at", 0) >= RETRY_AFTER
+            if start:
+                _refreshing.add(key)
+        if start:
+            threading.Thread(target=_refresh, args=(key, ttl, source, fn, persist), daemon=True).start()
+        return _wrap(e, True)
     with _guard:
         lock = _locks.setdefault(key, threading.Lock())
     with lock:

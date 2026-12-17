@@ -400,7 +400,7 @@ def short_rate(T: float) -> float:
 # ---------------------------------------------------------------- calendars
 
 def _nasdaq(path: str) -> list[dict]:
-    j = _get(f"https://api.nasdaq.com/api/{path}", timeout=25).json()
+    j = _get(f"https://api.nasdaq.com/api/{path}", timeout=10).json()
     if (j.get("status") or {}).get("rCode", 200) != 200:
         raise RuntimeError("Nasdaq refused the request")
     return (j.get("data") or {}).get("rows") or []
@@ -435,7 +435,7 @@ def econ_calendar() -> dict:
                             "actual": _txt(r.get("actual")), "consensus": _txt(r.get("consensus")), "previous": _txt(r.get("previous")),
                             "about": _txt(r.get("description"))[:400]})
         return out
-    return cached("eco", 1800, "nasdaq calendar", go)
+    return cached("eco", 1800, "nasdaq calendar", go, background=True)
 
 
 def earnings_calendar() -> dict:
@@ -448,7 +448,7 @@ def earnings_calendar() -> dict:
                             "symbol": _txt(r.get("symbol")).replace(".", "-"), "name": _txt(r.get("name")), "mcap": int(cap) if cap else None,
                             "eps": _txt(r.get("epsForecast")), "last_eps": _txt(r.get("lastYearEPS")), "estimates": _txt(r.get("noOfEsts"))})
         return sorted(out, key=lambda r: (r["date"], -(r["mcap"] or 0)))
-    return cached("ern", 3 * 3600, "nasdaq calendar", go)
+    return cached("ern", 3 * 3600, "nasdaq calendar", go, background=True)
 
 
 # ---------------------------------------------------------------- news
