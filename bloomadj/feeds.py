@@ -633,7 +633,7 @@ def peers(sym: str, chosen: list[str]) -> dict:
             d = d[~d["name"].str.lower().str.split().str[0].duplicated() | (d.index == sym)]        # one share class each
             # nearest in size, so a small company is not measured only against the giants
             near = (np.log(d["mcap"].clip(lower=1)) - np.log(max(t.loc[sym, "mcap"], 1))).abs().sort_values()
-            chosen, how = [s for s in near.index if s != sym][:8], f"nearest in size in {t.loc[sym, 'industry']}, as Nasdaq files it"
+            chosen, how = [s for s in near.index if s != sym][:8], f"nearest in size in {t.loc[sym, 'industry']}, as Yahoo files it"
         if not chosen:
             def go():
                 from yfinance.data import YfData

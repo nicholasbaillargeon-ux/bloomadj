@@ -105,4 +105,4 @@ Quotes fall back to the lake's last close. Failures back off for 30 seconds.
 - [awesome-quant](https://github.com/wilsonfreitas/awesome-quant): the map of libraries for pricing, indicators and risk.
 
 Bundled: TradingView Lightweight Charts (Apache-2.0) and IBM Plex (SIL OFL, `bloomadj/static/fonts/OFL.txt`).
-Data: Yahoo Finance, CBOT futures, New York Fed, US Treasury, Nasdaq, CNBC, MarketWatch, Seeking Alpha, Federal Reserve, ECB, SEC.
+Data: Yahoo Finance, CBOT futures, New York Fed, US Treasury, CNBC, MarketWatch, Seeking Alpha, Federal Reserve, ECB, SEC.

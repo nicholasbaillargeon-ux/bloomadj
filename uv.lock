@@ -97,7 +97,7 @@ requires-dist = [
     { name = "scikit-learn", specifier = ">=1.5" },
     { name = "scipy", specifier = ">=1.12" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30" },
-    { name = "yfinance", specifier = ">=0.2.60" },
+    { name = "yfinance", specifier = ">=1.8" },
 ]
 
 [package.metadata.requires-dev]

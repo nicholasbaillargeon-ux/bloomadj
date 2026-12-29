@@ -5,11 +5,11 @@ process whenever the lake has a newer bar than the saved screen, and serves the 
 """
 from __future__ import annotations
 
-import io
 import os
 import sys
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pandas as pd
@@ -41,35 +41,112 @@ def metrics(df: pd.DataFrame) -> dict | None:
             "rel_vol": float(v.iloc[-1] / vol20) if vol20 > 0 else np.nan}
 
 
-def names() -> pd.DataFrame:
-    """Symbol -> name, sector, industry, market cap, ETF flag. Falls back to the last saved copy."""
-    from .feeds import _get
-    f = settings.data_dir / "names.parquet"
-    if f.exists() and time.time() - f.stat().st_mtime < 20 * 3600:
-        return pd.read_parquet(f)
+# Exchange-listed bonds and preferreds carry their issuer's market cap and would pose as mega-caps
+DEBT = r"\d%|Notes?\b|Debenture|Preferred|Subordinated|ZONES|Warrants?\b|Trust Units"
+EXCHANGES = ["NMS", "NGM", "NCM", "NYQ", "ASE", "PCX", "BTS"]
+COLUMNS = ["name", "sector", "industry", "mcap", "country", "etf"]
+COUNTRY_LOOKUPS = 250      # per refresh, biggest companies first; the rest wait for the next night
+
+
+def _screen_all(q, keep) -> list:
+    """Every match for a Yahoo screener query, 250 at a time."""
+    import yfinance as yf
+
+    from .feeds import _yahoo
+    out, seen = [], 0
+    while True:
+        with _yahoo:
+            r = yf.screen(q, size=250, offset=seen, sortField="ticker", sortAsc=True)
+        out += [keep(x) for x in r["quotes"]]
+        seen += len(r["quotes"])
+        if seen >= r["total"]:
+            return out
+        if not r["quotes"]:
+            raise RuntimeError(f"Yahoo sent {seen} of {r['total']} rows")
+
+
+def _listed(query, *more):
+    return query("and", [query("eq", ["region", "us"]), query("is-in", ["exchange", *EXCHANGES]), *more])
+
+
+def _name(x: dict) -> str | None:
+    return x.get("longName") or x.get("shortName")
+
+
+def _funds() -> pd.Series:
+    """Symbol -> name of every US-listed ETF and ETN."""
+    from yfinance import ETFQuery
+    rows = _screen_all(_listed(ETFQuery), lambda x: (x["symbol"], _name(x), x.get("quoteType")))
+    return pd.Series({s: n for s, n, kind in rows if kind == "ETF"}, dtype=object)
+
+
+def _companies() -> pd.DataFrame:
+    """Name, sector, industry and market cap of every US-listed company. Yahoo's quotes leave the industry
+    out, so each industry is asked for by name."""
+    from yfinance import EquityQuery
+    from yfinance.const import EQUITY_SCREENER_EQ_MAP
+
+    def one(job):
+        sector, industry = job
+        return _screen_all(_listed(EquityQuery, EquityQuery("eq", ["industry", industry])),
+                           lambda x: (x["symbol"], _name(x), sector, industry, x.get("marketCap")))
+
+    jobs = [(s, i) for s, group in EQUITY_SCREENER_EQ_MAP["industry"].items() for i in sorted(group)]
+    with ThreadPoolExecutor(4) as ex:
+        rows = [r for part in ex.map(one, jobs) for r in part]
+    d = pd.DataFrame(rows, columns=["symbol", "name", "sector", "industry", "mcap"]).drop_duplicates("symbol").set_index("symbol")
+    d["mcap"] = pd.to_numeric(d["mcap"], errors="coerce").where(lambda v: v > 0)
+    return d
+
+
+def _country(sym: str) -> str:
+    from yfinance.data import YfData
+
+    from .feeds import _yahoo
     try:
-        rows = _get("https://api.nasdaq.com/api/screener/stocks?tableonly=false&download=true", timeout=60).json()["data"]["rows"]
-        s = pd.DataFrame(rows)
-        s["symbol"] = s["symbol"].str.strip().str.replace("/", "-", regex=False)
-        s["mcap"] = pd.to_numeric(s["marketCap"], errors="coerce")
-        s = s.drop_duplicates("symbol").set_index("symbol")[["name", "sector", "industry", "mcap", "country"]]
-        t = pd.read_csv(io.StringIO(_get("https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqtraded.txt", timeout=60).text), sep="|")
-        t = t[t["Symbol"].notna() & (t["Test Issue"] == "N")]
-        t["symbol"] = t["Symbol"].str.replace(".", "-", regex=False)
-        t = t.drop_duplicates("symbol").set_index("symbol")
-        d = s.reindex(s.index.union(t.index))
-        d["name"] = d["name"].fillna(t["Security Name"])
-        d["etf"] = (t["ETF"] == "Y").reindex(d.index).fillna(False).astype(bool)
-        d["name"] = d["name"].astype(str).str.replace(r"\s+(- )?(Common Stock|Common Shares|Ordinary Shares?|Class [A-C] Common Stock).*$", "", regex=True).str.strip()
-        if len(d) < 3000:
-            raise RuntimeError("symbol directory looks truncated")
+        with _yahoo:
+            j = YfData().get_raw_json(f"https://query2.finance.yahoo.com/v10/finance/quoteSummary/{sym}", params={"modules": "assetProfile"})
+        return j["quoteSummary"]["result"][0]["assetProfile"].get("country") or ""
+    except Exception:          # one company without a country is not a failed refresh
+        return ""
+
+
+def merge(companies: pd.DataFrame, funds: pd.Series, old: pd.DataFrame) -> pd.DataFrame:
+    """One row per symbol. From the last list: countries, since head offices rarely move, and the names of bonds
+    and preferreds, which Yahoo lists under their issuer's plain name (and without a market cap)."""
+    d = companies.reindex(companies.index.union(funds.index).union(old.index))
+    was = old["name"].reindex(d.index)
+    d["name"] = d["name"].fillna(funds.reindex(d.index))
+    bond = d["mcap"].isna() & was.fillna("").str.contains(DEBT, case=False, regex=True)
+    d["name"] = d["name"].mask(bond, was).fillna(was).fillna("")
+    d["etf"] = d.index.isin(funds.index) | old["etf"].reindex(d.index).fillna(False).astype(bool)
+    d["country"] = old["country"].reindex(d.index).fillna("")
+    return d[COLUMNS]
+
+
+def names() -> pd.DataFrame:
+    """Symbol -> name, sector, industry, market cap, country, ETF flag. Falls back to the last saved copy, and says so."""
+    f = settings.data_dir / "names.parquet"
+    old = pd.read_parquet(f) if f.exists() else pd.DataFrame(columns=COLUMNS)
+    if len(old) and time.time() - f.stat().st_mtime < 20 * 3600:
+        return old
+    try:
+        companies, funds = _companies(), _funds()
+        if len(companies) < 3000 or len(funds) < 2000:
+            raise RuntimeError(f"list looks truncated: {len(companies)} companies, {len(funds)} funds")
+        d = merge(companies, funds, old)
+        ask = d[(d["country"] == "") & d["mcap"].notna() & ~d["etf"]].nlargest(COUNTRY_LOOKUPS, "mcap").index
+        with ThreadPoolExecutor(4) as ex:
+            d.loc[ask, "country"] = list(ex.map(_country, ask))
         settings.data_dir.mkdir(parents=True, exist_ok=True)
-        d.to_parquet(f)
+        tmp = f.with_suffix(".tmp")
+        d.to_parquet(tmp)
+        tmp.replace(f)
         return d
-    except Exception:
-        if f.exists():
-            return pd.read_parquet(f)
-        return pd.DataFrame(columns=["name", "sector", "industry", "mcap", "country", "etf"])
+    except Exception as ex:
+        kept = f"using the list from {time.strftime('%Y-%m-%d', time.localtime(f.stat().st_mtime))}" if len(old) else "no saved list to fall back on"
+        print(f"names: {type(ex).__name__}: {str(ex)[:160]}; {kept}", file=sys.stderr)
+        return old
 
 
 def build() -> pd.DataFrame:
@@ -118,14 +195,16 @@ def table() -> pd.DataFrame | None:
     m = path().stat().st_mtime
     if _mem is None or _mem[0] != m:
         d = pd.read_parquet(path())
-        # Exchange-listed bonds and preferreds carry their issuer's market cap and would pose as mega-caps
-        d["debt"] = d["name"].str.contains(r"\d%|Notes?\b|Debenture|Preferred|Subordinated|ZONES|Warrants?\b|Trust Units", case=False, regex=True)
+        d["debt"] = d["name"].str.contains(DEBT, case=False, regex=True)
         _mem = (m, d)
     return _mem[1]
 
 
 FIELDS = {"last": "Price", "r1d": "1D", "r5d": "5D", "r1m": "1M", "r3m": "3M", "r6m": "6M", "r12m": "12M", "ytd": "YTD", "vol": "Volatility", "rsi": "RSI",
           "from_high": "Off 52w high", "from_low": "Above 52w low", "vs50": "vs 50d", "vs200": "vs 200d", "dollar_vol": "Dollar volume", "rel_vol": "Relative volume", "mcap": "Market cap"}
+# Saved layouts may still hold the names Nasdaq used, before the list came from Yahoo
+OLD_SECTORS = {"Finance": "Financial Services", "Health Care": "Healthcare", "Consumer Discretionary": "Consumer Cyclical",
+               "Consumer Staples": "Consumer Defensive", "Telecommunications": "Communication Services"}
 _RULE = re.compile(r"^(\w+)(>=|<=|>|<)(-?[\d.]+)$")
 
 
@@ -137,6 +216,9 @@ def query(rules: list[str], kind: str, sector: str, sort: str, desc: bool, limit
     d = df
     if kind in ("stock", "etf"):
         d = d[(d["etf"] == (kind == "etf")) & ~(d["debt"] & ~d["etf"])]
+    known = set(df["sector"].dropna()) - {""}
+    if sector not in known:
+        sector = OLD_SECTORS.get(sector, sector)
     if sector:
         d = d[d["sector"] == sector]
     for r in rules:
@@ -149,7 +231,7 @@ def query(rules: list[str], kind: str, sector: str, sort: str, desc: bool, limit
     if sort not in FIELDS:
         raise BadInput("cannot sort by that column")
     d = d.sort_values(sort, ascending=not desc, na_position="last")
-    return {"total": len(d), "universe": len(df), "as_of": df["as_of"].max(), "sectors": sorted(x for x in df["sector"].dropna().unique() if x),
+    return {"total": len(d), "universe": len(df), "as_of": df["as_of"].max(), "sector": sector, "sectors": sorted(known),
             "rows": d.head(limit).reset_index().drop(columns=["as_of", "country", "debt"]).to_dict("records")}
 
 

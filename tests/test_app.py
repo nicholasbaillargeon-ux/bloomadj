@@ -5,7 +5,7 @@ import time
 import pandas as pd
 import pytest
 
-from bloomadj import cache, feeds, store, suite
+from bloomadj import cache, feeds, screen, store, suite
 from bloomadj.cache import FeedError
 
 
@@ -191,6 +191,36 @@ def test_earnings_calendar_listed_only_and_results_win():
         ["WEXPF", "Western Exploration", 2.6e7, "2026-12-29T10:00:00.000Z", "TNS", None, None]], DAYS, listed)
     assert [(r["symbol"], r["name"], r["when"], r["eps"], r["reported"]) for r in rows] == [
         ("ORCL", "Oracle Corporation", "After close", "1.89", "2.04"), ("ZDGE", "Zedge", "Before open", "0.02", "0.00")]
+
+
+def test_company_list_merge():
+    companies = pd.DataFrame({"name": ["Apple Inc.", "AGNC Investment Corp.", "New Co"], "sector": ["Technology", "Real Estate", "Energy"],
+                              "industry": ["Consumer Electronics", "REIT—Mortgage", "Oil & Gas E&P"], "mcap": [5e12, float("nan"), 1e9]}, index=["AAPL", "AGNCL", "NEWC"])
+    funds = pd.Series({"SPY": "SPDR S&P 500 ETF Trust"})
+    old = pd.DataFrame({"name": ["Apple", "AGNC Depositary Shares 7.75% Preferred"], "country": ["United States", ""], "etf": [False, False]}, index=["AAPL", "AGNCL"])
+    d = screen.merge(companies, funds, old)
+    assert d.loc["AAPL"].tolist() == ["Apple Inc.", "Technology", "Consumer Electronics", 5e12, "United States", False]
+    assert d.loc["SPY", "etf"] and d.loc["SPY", "name"] == funds["SPY"] and d.loc["NEWC", "country"] == ""
+    assert "Preferred" in d.loc["AGNCL", "name"]          # still recognisable, so it stays out of stock screens
+
+
+def test_company_list_failure_keeps_the_old_list_and_says_so(monkeypatch, tmp_path, capsys):
+    import os
+    old = pd.DataFrame({"name": ["Apple"], "sector": ["Technology"], "industry": ["x"], "mcap": [1.0], "country": ["United States"], "etf": [False]}, index=["AAPL"])
+    old.to_parquet(tmp_path / "names.parquet")
+    os.utime(tmp_path / "names.parquet", (0, 0))
+    monkeypatch.setattr(screen.settings, "data_dir", tmp_path)
+    monkeypatch.setattr(screen, "_companies", lambda: (_ for _ in ()).throw(RuntimeError("blocked")))
+    assert screen.names().equals(old)
+    assert "blocked; using the list from 19" in capsys.readouterr().err
+
+
+def test_a_saved_screen_with_an_old_sector_name_still_works(monkeypatch):
+    t = pd.DataFrame({"sector": ["Financial Services", "Energy"], "mcap": [2.0, 1.0], "etf": False, "debt": False, "country": "",
+                      "as_of": pd.Timestamp("2026-12-28")}, index=pd.Index(["JPM", "XOM"], name="symbol"))
+    monkeypatch.setattr(screen, "table", lambda: t)
+    r = screen.query([], "all", "Finance", "mcap", True, 5)
+    assert r["sector"] == "Financial Services" and [x["symbol"] for x in r["rows"]] == ["JPM"]
 
 
 @pytest.mark.live

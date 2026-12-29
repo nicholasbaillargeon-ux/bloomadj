@@ -45,7 +45,7 @@ const MOST = { flush: 1, every: 60, async run(c) {
 const IMAP = { every: 60, async run(c) {
   const span = c.state.span || 'r1d', d = await c.get('heatmap?span=' + span), lim = { r1d: 3, r5d: 7, r1m: 14, r3m: 25, ytd: 45, r12m: 60 }[span];
   put(c.el, h('div', { style: { display: 'flex', flexDirection: 'column', height: '100%' } }, h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center' } }, seg([['r1d', '1D'], ['r5d', '5D'], ['r1m', '1M'], ['r3m', '3M'], ['ytd', 'YTD'], ['r12m', '12M']], span, v => { c.state.span = v; c.reload(); }, 'Window'),
-    h('span.dim', { style: { marginBottom: '8px' } }, `Largest 120 US companies, sectors as Nasdaq files them. Area is market cap; full colour at ±${lim}%.`)), h('div', { style: { flex: 1, minHeight: '260px' } }, treemap(d, lim, (s, e) => c.go(s + ' DES', e)))));
+    h('span.dim', { style: { marginBottom: '8px' } }, `Largest 120 US companies, sectors as Yahoo files them. Area is market cap; full colour at ±${lim}%.`)), h('div', { style: { flex: 1, minHeight: '260px' } }, treemap(d, lim, (s, e) => c.go(s + ' DES', e)))));
 } };
 
 const SECT = { flush: 1, every: 60, async run(c) { const d = await c.get('sectors'); put(c.el, table([S(c, 'GP'), N, { k: 'last', t: 'Last', n: 1, f: f.px }, { k: 'pct', t: 'Today', n: 1, f: v => f.pc(v), c: dir }, pct('r5d', '5D'), pct('r1m', '1M'), pct('r3m', '3M'), pct('ytd', 'YTD'), pct('r12m', '12M')], d, { sort: ['pct', true] })); } };
@@ -192,7 +192,7 @@ const ERN = { flush: 1, every: 600, async run(c) { const d = await c.get('calend
 const PRE = { 'Large companies': ['stock', 'mcap>10000000000', 'mcap'], 'Momentum leaders': ['stock', 'mcap>2000000000,r12m>0.3,vs200>0,from_high>-0.1', 'r12m'], 'Oversold in an uptrend': ['stock', 'mcap>2000000000,vs200>0,rsi<35', 'rsi', false], 'Unusual volume': ['stock', 'mcap>1000000000,rel_vol>3', 'rel_vol'], 'New 52-week highs': ['stock', 'mcap>2000000000,from_high>=-0.005', 'mcap'], 'Calm ETFs': ['etf', 'dollar_vol>20000000,vol<0.12', 'r12m'] };
 const EQS = { flush: 1, async run(c) {
   const st = c.state.q ||= { p: 'Large companies' }, pre = PRE[st.p]; st.kind ??= pre[0]; st.rules ??= pre[1]; st.sort ??= pre[2]; st.desc ??= pre[3] ?? true;
-  const r = await c.get('screen?' + qs({ rules: st.rules, kind: st.kind, sector: st.sector, sort: st.sort, desc: st.desc, limit: 150 }));
+  const r = await c.get('screen?' + qs({ rules: st.rules, kind: st.kind, sector: st.sector, sort: st.sort, desc: st.desc, limit: 150 })); st.sector = r.sector;
   const form = h('form.form', { style: { padding: '10px 10px 0' }, onsubmit: e => { e.preventDefault(); st.rules = e.target.elements.rules.value; c.reload(); } },
     h('label', {}, 'Start from', h('select', { onchange: e => { c.state.q = { p: e.target.value }; c.reload(); } }, Object.keys(PRE).map(k => h('option', { selected: k === st.p }, k)))),
     h('label', {}, 'Universe', h('select', { onchange: e => { st.kind = e.target.value; c.reload(); } }, [['stock', 'Stocks'], ['etf', 'ETFs'], ['all', 'Both']].map(([v, t]) => h('option', { value: v, selected: v === st.kind }, t)))),
