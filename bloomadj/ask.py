@@ -114,7 +114,7 @@ def t_treasury():
 
 
 def t_economic_calendar():
-    return [{k: r[k] for k in ("date", "time", "event", "actual", "consensus", "previous")} for r in feeds.econ_calendar()["data"] if r["country"] == "United States"][:50], "ECO"
+    return [{k: r[k] for k in ("date", "time", "event", "actual", "previous", "revised")} for r in feeds.econ_calendar()["data"] if r["country"] == "United States"][:50], "ECO"
 
 
 def t_screen(rules: str, sort: str = "mcap", descending: bool = True):

@@ -399,11 +399,46 @@ def short_rate(T: float) -> float:
 
 # ---------------------------------------------------------------- calendars
 
-def _nasdaq(path: str) -> list[dict]:
-    j = _get(f"https://api.nasdaq.com/api/{path}", timeout=10).json()
-    if (j.get("status") or {}).get("rCode", 200) != 200:
-        raise RuntimeError("Nasdaq refused the request")
-    return (j.get("data") or {}).get("rows") or []
+COUNTRIES = {k: v for k, v in (p.split(":") for p in (
+    "AE:United Arab Emirates|AR:Argentina|AT:Austria|AU:Australia|BE:Belgium|BH:Bahrain|BR:Brazil|CA:Canada|CH:Switzerland|CL:Chile|CN:China|"
+    "CO:Colombia|CZ:Czech Republic|DE:Germany|DK:Denmark|EE:Estonia|EG:Egypt|ES:Spain|EU:Euro Zone|FI:Finland|FR:France|GB:United Kingdom|"
+    "GH:Ghana|GR:Greece|HK:Hong Kong|HU:Hungary|ID:Indonesia|IE:Ireland|IL:Israel|IN:India|IS:Iceland|IT:Italy|JP:Japan|KE:Kenya|KR:South Korea|"
+    "KW:Kuwait|LT:Lithuania|LV:Latvia|MX:Mexico|MY:Malaysia|NA:Namibia|NG:Nigeria|NL:Netherlands|NO:Norway|NZ:New Zealand|OM:Oman|PE:Peru|"
+    "PH:Philippines|PL:Poland|PT:Portugal|QA:Qatar|RO:Romania|RU:Russia|SA:Saudi Arabia|SE:Sweden|SG:Singapore|SK:Slovakia|TH:Thailand|"
+    "TR:Turkey|TW:Taiwan|UA:Ukraine|UG:Uganda|US:United States|VN:Vietnam|ZA:South Africa|ZM:Zambia").split("|"))}
+_CAL_URL = "https://query1.finance.yahoo.com/v1/finance/visualization"
+_CAL_PAGE = 100       # Yahoo's ceiling for one answer
+
+
+def _yahoo_calendar(kind: str, fields: list[str], start: date, end: date, extra: list[dict] = ()) -> list[list]:
+    """Every row from start up to midnight UTC on end, oldest first. Asked for directly and not through
+    yfinance's Calendars, which turns a genuine 0.0 reading into a missing one."""
+    from yfinance.data import YfData
+    op = lambda o, *a: {"operator": o, "operands": list(a)}
+    query = op("AND", op("GTE", "startdatetime", start.isoformat()), op("LTE", "startdatetime", end.isoformat()), *extra)
+
+    def page(offset: int) -> tuple[int, list[list]]:
+        with _yahoo:
+            r = YfData().post(_CAL_URL, params={"lang": "en-US", "region": "US"}, body={
+                "sortType": "ASC", "sortField": "startdatetime", "entityIdType": kind, "includeFields": fields,
+                "size": _CAL_PAGE, "offset": offset, "query": query})
+        r.raise_for_status()
+        res = ((r.json().get("finance") or {}).get("result") or [None])[0]
+        if not res:
+            raise RuntimeError("Yahoo refused the calendar request")
+        return res.get("total") or 0, (res.get("documents") or [{}])[0].get("rows") or []
+
+    total, rows = page(0)
+    with ThreadPoolExecutor(3) as ex:
+        for _, more in ex.map(page, range(_CAL_PAGE, total, _CAL_PAGE)):
+            rows += more
+    if len(rows) < total * 0.98:          # rows can move between pages; a missing page cannot be passed off as a quiet week
+        raise RuntimeError(f"Yahoo sent {len(rows)} of {total} calendar rows")
+    return rows
+
+
+def _ny(stamp: str) -> datetime:
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone(NY)
 
 
 def _txt(v) -> str:
@@ -419,36 +454,63 @@ def _weekdays(n: int) -> list[date]:
     return out
 
 
-def _by_day(kind: str) -> list[tuple[date, list[dict]]]:
-    days = _weekdays(5)
-    with ThreadPoolExecutor(3) as ex:
-        return list(zip(days, ex.map(lambda d: _nasdaq(f"calendar/{kind}?date={d}"), days)))
+def parse_econ(rows: list[list], days: list[date]) -> list[dict]:
+    """[release, country, UTC time, period, actual, previous, revised-from] -> the ECO screen's rows."""
+    out, seen = [], set()
+    for name, cc, stamp, period, actual, previous, revised in rows:
+        if not stamp:
+            continue
+        # Midnight UTC exactly is how Yahoo writes "this date, no time given"
+        timed = "T00:00:00" not in stamp
+        d, at = (_ny(stamp).date(), _ny(stamp).strftime("%H:%M")) if timed else (date.fromisoformat(stamp[:10]), "")
+        event = re.sub(r"\s*\*\s*$", "", _txt(name))
+        event = re.sub(r"\b(MM|QQ|YY)\b", lambda m: {"MM": "MoM", "QQ": "QoQ", "YY": "YoY"}[m[0]], event) + (f" ({_txt(period)})" if period else "")
+        row = {"date": d.isoformat(), "time": at, "country": COUNTRIES.get(cc, _txt(cc)), "event": event, "actual": _txt(actual),
+               "previous": _txt(previous), "revised": _txt(revised), "about": ""}
+        key = (row["date"], at, cc, event)
+        if d in days and key not in seen:
+            seen.add(key)
+            out.append(row)
+    return sorted(out, key=lambda r: (r["date"], r["time"] or "99"))
 
 
 def econ_calendar() -> dict:
     def go():
-        out = []
-        for d, rows in _by_day("economicevents"):
-            for r in rows:
-                # Nasdaq labels this column "gmt" but the values are New York time
-                out.append({"date": d.isoformat(), "time": _txt(r.get("gmt")), "country": _txt(r.get("country")), "event": _txt(r.get("eventName")),
-                            "actual": _txt(r.get("actual")), "consensus": _txt(r.get("consensus")), "previous": _txt(r.get("previous")),
-                            "about": _txt(r.get("description"))[:400]})
-        return out
-    return cached("eco", 1800, "nasdaq calendar", go, background=True)
+        days = _weekdays(5)
+        return parse_econ(_yahoo_calendar("economic_event", ["econ_release", "country_code", "startdatetime", "period", "after_release_actual",
+                                                             "prior_release_actual", "originally_reported_actual"], days[0], days[-1] + timedelta(days=2)), days)
+    return cached("eco", 1800, "yahoo calendar", go, background=True)
+
+
+def parse_earnings(rows: list[list], days: list[date], listed: pd.DataFrame | None) -> list[dict]:
+    """[symbol, name, market cap, UTC time, timing code, EPS forecast, reported EPS] -> the ERN screen's rows.
+    With `listed`, only symbols on a US exchange: Yahoo mixes in hundreds of over-the-counter ones."""
+    eps, out = lambda v: "" if v is None else f"{v:.2f}", {}
+    for sym, name, cap, stamp, code, forecast, reported in rows:
+        if not sym or not stamp or (listed is not None and sym not in listed.index):
+            continue
+        t = _ny(stamp)
+        if t.date() not in days:
+            continue
+        clock = "Before open" if (t.hour, t.minute) < (9, 30) else "After close" if t.hour >= 16 else "During market"
+        r = {"date": t.date().isoformat(), "when": {"BMO": "Before open", "AMC": "After close", "TAS": clock}.get(code, "Not stated"), "symbol": sym,
+             "name": _txt(name) or (_txt(listed.loc[sym, "name"]) if listed is not None else ""), "mcap": int(cap) if cap else None,
+             "eps": eps(forecast), "reported": eps(reported)}
+        key = (r["date"], sym)            # a forecast row and a results row can both exist for one day
+        if key not in out or (r["reported"] and not out[key]["reported"]):
+            out[key] = r
+    return sorted(out.values(), key=lambda r: (r["date"], -(r["mcap"] or 0)))
 
 
 def earnings_calendar() -> dict:
     def go():
-        out = []
-        for d, rows in _by_day("earnings"):
-            for r in rows:
-                cap = re.sub(r"[^\d]", "", r.get("marketCap") or "")
-                out.append({"date": d.isoformat(), "when": {"time-pre-market": "Before open", "time-after-hours": "After close"}.get(r.get("time"), "Not stated"),
-                            "symbol": _txt(r.get("symbol")).replace(".", "-"), "name": _txt(r.get("name")), "mcap": int(cap) if cap else None,
-                            "eps": _txt(r.get("epsForecast")), "last_eps": _txt(r.get("lastYearEPS")), "estimates": _txt(r.get("noOfEsts"))})
-        return sorted(out, key=lambda r: (r["date"], -(r["mcap"] or 0)))
-    return cached("ern", 3 * 3600, "nasdaq calendar", go, background=True)
+        from . import screen
+        days, eq = _weekdays(5), lambda k, v: {"operator": "EQ", "operands": [k, v]}
+        rows = _yahoo_calendar("sp_earnings", ["ticker", "companyshortname", "intradaymarketcap", "startdatetime", "startdatetimetype", "epsestimate", "epsactual"],
+                               days[0], days[-1] + timedelta(days=2),
+                               [eq("region", "us"), {"operator": "OR", "operands": [eq("eventtype", "EAD"), eq("eventtype", "ERA")]}])
+        return parse_earnings(rows, days, screen.table())
+    return cached("ern", 3 * 3600, "yahoo calendar", go, background=True)
 
 
 # ---------------------------------------------------------------- news

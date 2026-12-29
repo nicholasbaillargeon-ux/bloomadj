@@ -2,6 +2,7 @@ import json
 import threading
 import time
 
+import pandas as pd
 import pytest
 
 from bloomadj import cache, feeds, store, suite
@@ -162,6 +163,34 @@ def test_rss_parser_drops_bad_links_and_refuses_entities():
 def test_treasury_parser_tolerates_missing_tenors():
     d = feeds.parse_treasury('Date,"1 Mo","2 Yr","10 Yr"\n12/15/2026,4.3,,4.8\n12/14/2026,4.2,4.7,4.9\n')
     assert d.index.is_monotonic_increasing and d["2 Yr"].isna().sum() == 1
+
+
+DAYS = [pd.Timestamp(d).date() for d in ("2026-12-29", "2026-12-30")]
+
+
+def test_econ_calendar_times_zeros_and_undated():
+    rows = feeds.parse_econ([
+        ["Initial Jobless Clm *", "US", "2026-12-30T13:30:00.000Z", None, None, "181", None],
+        ["PCE Price Index MM*", "US", "2026-12-29T13:30:00.000Z", "Nov", "0", "0.3", "0.2"],
+        ["PCE Price Index MM*", "US", "2026-12-29T13:30:00.000Z", "Nov", "0", "0.3", "0.2"],
+        ["CPI YY", "QA", "2026-12-30T00:00:00.000Z", "Nov", None, "1.1", None],
+        ["Out of range", "US", "2027-01-04T15:00:00.000Z", None, None, None, None]], DAYS)
+    assert [(r["date"], r["time"], r["country"], r["event"]) for r in rows] == [
+        ("2026-12-29", "08:30", "United States", "PCE Price Index MoM (Nov)"),
+        ("2026-12-30", "08:30", "United States", "Initial Jobless Clm"),
+        ("2026-12-30", "", "Qatar", "CPI YoY (Nov)")]          # date kept, not pushed back to the evening before
+    assert rows[0]["actual"] == "0" and rows[1]["actual"] == ""          # a zero reading is a reading
+
+
+def test_earnings_calendar_listed_only_and_results_win():
+    listed = pd.DataFrame({"name": ["Oracle", "Zedge"]}, index=["ORCL", "ZDGE"])
+    rows = feeds.parse_earnings([
+        ["ZDGE", None, 3e7, "2026-12-29T14:00:00.000Z", "TAS", 0.02, 0.0],
+        ["ORCL", "Oracle Corporation", 3.6e11, "2026-12-29T21:00:00.000Z", "AMC", 1.89, None],
+        ["ORCL", "Oracle Corporation", 3.6e11, "2026-12-29T21:05:00.000Z", "TAS", 1.89, 2.04],
+        ["WEXPF", "Western Exploration", 2.6e7, "2026-12-29T10:00:00.000Z", "TNS", None, None]], DAYS, listed)
+    assert [(r["symbol"], r["name"], r["when"], r["eps"], r["reported"]) for r in rows] == [
+        ("ORCL", "Oracle Corporation", "After close", "1.89", "2.04"), ("ZDGE", "Zedge", "Before open", "0.02", "0.00")]
 
 
 @pytest.mark.live
