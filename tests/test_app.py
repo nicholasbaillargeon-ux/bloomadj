@@ -165,6 +165,27 @@ def test_treasury_parser_tolerates_missing_tenors():
     assert d.index.is_monotonic_increasing and d["2 Yr"].isna().sum() == 1
 
 
+@pytest.mark.parametrize("missing,status,works", [(0, 404, True), (0, 500, False), (1, 404, False)])
+def test_treasury_survives_a_new_year_with_no_file_yet(monkeypatch, missing, status, works):
+    """On January 1st the Treasury has no file for the new year; last year's rates are still the latest."""
+    year = pd.Timestamp.now().year
+    head = "Date," + ",".join(f'"{t}"' for t in feeds.TENORS)
+    def get(url, **kw):
+        yr, req = int(url.split(".csv/")[1][:4]), feeds.httpx.Request("GET", url)
+        if yr == year - missing:
+            feeds.httpx.Response(status, request=req).raise_for_status()
+        rows = "".join(f"\n12/{d}/{yr}," + ",".join(["4.2"] * len(feeds.TENORS)) for d in (31, 30))
+        return feeds.httpx.Response(200, text=head + rows + "\n", request=req)
+    monkeypatch.setattr(feeds, "_get", get)
+    monkeypatch.setattr(feeds, "cached", lambda key, ttl, source, fn: fn())
+    if works:
+        dates = [c["date"] for c in feeds.treasury()["curves"]]
+        assert dates[0] == f"{year - 1}-12-31" and dates[3][:7] == f"{year - 2}-12"   # a year back is an older file
+    else:
+        with pytest.raises(feeds.httpx.HTTPStatusError):
+            feeds.treasury()
+
+
 DAYS = [pd.Timestamp(d).date() for d in ("2026-12-29", "2026-12-30")]
 
 

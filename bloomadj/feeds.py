@@ -368,11 +368,18 @@ def treasury() -> dict:
         y = date.today().year
         frames = []
         for yr in (y - 1, y):
-            txt = _get(url.format(y=yr)).text
-            if txt.strip().startswith("Date") and txt.count("\n") > 1:   # early January: the new file is empty
+            try:
+                txt = _get(url.format(y=yr)).text
+            except httpx.HTTPStatusError as ex:
+                if yr == y and ex.response.status_code == 404:   # early January: no file until the year's first rates
+                    continue
+                raise
+            if txt.strip().startswith("Date") and txt.count("\n") > 1:   # or there is one, still empty
                 frames.append(parse_treasury(txt))
         df = pd.concat(frames).sort_index()
         last = df.index[-1]
+        if df.index[0] > last - pd.Timedelta(days=365):   # around New Year, "1 year ago" is in the file before those
+            df = pd.concat([parse_treasury(_get(url.format(y=y - 2)).text), df]).sort_index()
 
         def curve(d):
             row = df.loc[:d].iloc[-1].dropna()
